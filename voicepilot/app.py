@@ -1348,6 +1348,51 @@ def _setup_logging() -> None:
                                                  args.exc_traceback)
 
 
+def _selftest() -> int:
+    """Check, without a window, that what the app needs works in this install (used to
+    test the packaged app). Writes the results to the log; returns 0 when all pass."""
+    results: list[tuple[str, bool, str]] = []
+
+    def step(name: str, check) -> None:
+        try:
+            detail = check() or ""
+            results.append((name, True, str(detail)))
+        except Exception as err:
+            results.append((name, False, f"{type(err).__name__}: {err}"))
+
+    from .computer import ensure_dpi_aware, image_block
+    from .tools import Executor
+    ensure_dpi_aware()
+    computer = Computer(max_edge=1280)
+    executor = Executor(computer, lambda action, details: False)
+    step("screenshot and controls", lambda: [b["type"] for b in executor.screen_blocks("x")])
+    step("JPEG encoding", lambda: len(image_block(computer.capture()[0])["source"]["data"]))
+    step("UI Automation", lambda: (uia.warm_up(), uia.focused_is_password())[1] is not None)
+    step("app list", lambda: (winapps.APPS.wait(30), len(winapps.APPS.search("notepad")))[1])
+    step("microphones", lambda: len(__import__("voicepilot.audio", fromlist=["x"])
+                                    .input_device_names()))
+    step("speech model", lambda: stt.Transcriber(2).transcribe(np.zeros(16000, np.float32),
+                                                                16000) or "loaded")
+    step("keyboard hook", lambda: __import__("pynput.keyboard", fromlist=["x"]).Listener)
+
+    def api() -> str:
+        import anthropic
+        from .config import env_credentials, get_api_key
+        from .router import best
+        key = get_api_key() or env_credentials().get("ANTHROPIC_API_KEY")
+        if not key:
+            return "no API key saved yet (fine before first use)"
+        anthropic.Anthropic(api_key=key, max_retries=1, timeout=20).models.retrieve(
+            best("api").model)
+        return "key accepted"
+    step("Anthropic API", api)
+    ok = all(passed for _name, passed, _detail in results)
+    for name, passed, detail in results:
+        log.info("selftest %s: %s %s", "ok  " if passed else "FAIL", name, detail)
+    log.info("selftest %s", "passed" if ok else "FAILED")
+    return 0 if ok else 1
+
+
 def main() -> int:
     # Under pythonw there is no console; give libraries that print somewhere to write.
     if sys.stdout is None:
@@ -1358,6 +1403,8 @@ def main() -> int:
     log.info("%s %s starting", APP_NAME, __version__)
     isolate_environment()
     account.hide_console()
+    if "--selftest" in sys.argv:
+        return _selftest()
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)

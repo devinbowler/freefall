@@ -52,7 +52,8 @@ def cli_path() -> Path | None:
     try:
         import claude_agent_sdk
     except Exception as err:
-        log.warning("the Claude Agent SDK is not installed: %s", err)
+        # The downloadable app leaves it out on purpose: it runs on an API key.
+        log.info("Claude Code is not included here (%s); use an API key", err)
         return None
     path = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude.exe"
     return path if path.is_file() else None

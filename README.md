@@ -4,6 +4,29 @@ Hold a key, say what you want, and watch your PC do it. Voice Pilot looks at the
 works the way a person would: its pointer glides to each button, field and link and clicks
 it, and the text appears as it types. It lives in the system tray.
 
+## Download (no setup)
+
+1. Go to the [latest release](https://github.com/devinbowler/freefall/releases/latest) and
+   download **VoicePilot-windows.zip** (Windows 10 or 11, 64-bit).
+2. Unzip it anywhere and open **Voice Pilot.exe** in the `Voice Pilot` folder. Windows may
+   say it protected your PC, because the app is not signed: choose **More info**, then
+   **Run anyway**.
+3. Settings opens on the **Claude** page: paste your Anthropic API key (create one at
+   <https://platform.claude.com/keys/api-keys>), press **Test**, then **Save**.
+4. The first start downloads the speech model (about 460 MB) into
+   `%LOCALAPPDATA%\Voice Pilot`; after that, hold **Ctrl+Shift+Space** and talk.
+
+The download works with an API key only; signing in with a Claude plan needs the version
+run from source (below). To check an install without opening anything, run
+`"Voice Pilot.exe" --selftest` and read `%LOCALAPPDATA%\Voice Pilot\data\voicepilot.log`.
+
+## Run from source
+
+Python 3.15 on Windows: `python -m venv .venv`, then
+`.venv\Scripts\pip install -r requirements.txt`, then start `Start Voice Pilot.bat`.
+To build the download yourself: `powershell -ExecutionPolicy Bypass -File packaging\build.ps1`
+(writes `release\VoicePilot-windows.zip`).
+
 ## Start it
 
 Double-click **Voice Pilot** (the shortcut in this folder) or `Start Voice Pilot.bat`.

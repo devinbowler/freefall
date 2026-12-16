@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, 
 
 from . import APP_NAME, __version__, account, router, theme
 from .audio import input_device_names
-from .config import (CURSOR_SPEEDS, ROOT, Settings, delete_api_key, get_api_key,
-                     save_settings, set_api_key)
+from .config import (CURSOR_SPEEDS, FROZEN, ROOT, Settings, delete_api_key, get_api_key,
+                     plan_included, save_settings, set_api_key)
 from .hotkeys import HotkeyListener, key_name, sort_combo, validate_combo
 from .overlay import COLORS, draw_icon
 
@@ -39,6 +39,8 @@ _SIGN_IN_POLL_MS, _SIGN_IN_POLLS = 3000, 100
 # ----------------------------------------------------------- start with Windows
 
 def launch_command() -> str:
+    if FROZEN:                                   # the packaged app: start the program itself
+        return f'"{Path(sys.executable).resolve()}"'
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     if not pythonw.is_file():
         pythonw = Path(sys.executable)
@@ -256,6 +258,9 @@ class SettingsDialog(QDialog):
         self._connection = theme.Segmented([("plan", "Claude plan"), ("api", "API key")],
                                            self._settings.connection)
         self._connection.changed.connect(lambda _data: self._sync_connection())
+        if not plan_included():
+            self._connection.setOptionEnabled(
+                "plan", False, "Not included in this download. Use an API key.")
 
         # Claude plan
         self._plan_status = theme.StatusLine()

@@ -1,16 +1,29 @@
 """Settings, paths, the stored API key and the process environment."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
+import sys
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
-MODELS_DIR = ROOT / "models"
-ASSETS_DIR = ROOT / "assets"
+# Run from source, everything lives in this folder. As the packaged app (PyInstaller),
+# the program may sit anywhere (Downloads, Program Files), so what it writes - settings,
+# the log and the downloaded speech model - goes in the user's own app-data folder.
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    ROOT = Path(sys.executable).resolve().parent
+    _HOME = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Voice Pilot"
+    DATA_DIR = _HOME / "data"
+    MODELS_DIR = _HOME / "models"
+    ASSETS_DIR = Path(getattr(sys, "_MEIPASS", ROOT)) / "assets"
+else:
+    ROOT = Path(__file__).resolve().parent.parent
+    DATA_DIR = ROOT / "data"
+    MODELS_DIR = ROOT / "models"
+    ASSETS_DIR = ROOT / "assets"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 LOG_PATH = DATA_DIR / "voicepilot.log"
 
@@ -28,6 +41,18 @@ MODELS: dict[str, tuple[str, float, float]] = {
 FAST_MODE_MODELS = {"claude-opus-5-5", "claude-fable-5-2"}
 # How the app reaches Claude: the user's Claude plan sign-in, or an Anthropic API key.
 CONNECTIONS = ("plan", "api")
+
+
+def plan_included() -> bool:
+    """Is the Claude Code needed for a Claude plan sign-in here? (The downloadable app
+    leaves it out, about 300 MB, and works with an API key.) Does not import it."""
+    try:
+        spec = importlib.util.find_spec("claude_agent_sdk")
+    except (ImportError, ValueError):
+        return False
+    if spec is None or not spec.origin:
+        return False
+    return (Path(spec.origin).parent / "_bundled" / "claude.exe").is_file()
 THEMES = ("system", "light", "dark")
 # How quickly the on-screen cursor glides and text is typed, slowest first.
 CURSOR_SPEEDS = ("relaxed", "normal", "fast")
@@ -58,6 +83,8 @@ class Settings:
     def validate(self) -> None:
         if self.connection not in CONNECTIONS:
             self.connection = "plan"
+        if self.connection == "plan" and not plan_included():
+            self.connection = "api"
         if self.theme not in THEMES:
             self.theme = "system"
         if self.cursor_speed not in CURSOR_SPEEDS:
@@ -77,9 +104,11 @@ def load_settings() -> Settings:
     try:
         raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        settings.validate()          # e.g. no Claude Code in this install: use an API key
         return settings
     except (OSError, ValueError) as err:
         log.warning("could not read settings (%s); using defaults", err)
+        settings.validate()
         return settings
     known = {f.name: f for f in fields(Settings)}
     for key, value in raw.items() if isinstance(raw, dict) else ():
