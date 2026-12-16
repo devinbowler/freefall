@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Downloaded at first run (about 630 MB)
+models/
+
+# Per-machine: settings, the activity log (it records what was said and done),
+# generated sounds and preview pictures
+data/
+
+# Shortcut with paths on one PC
+*.lnk
+
+# Build output
+build/
+dist/
+release/
