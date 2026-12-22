@@ -100,6 +100,21 @@ def _class_name(hwnd) -> str:
     return buf.value
 
 
+def places() -> dict[int, tuple[int, int, int, int]]:
+    """Where every window on the screen is, by its handle. (Quick: no names, no programs.)"""
+    found: dict[int, tuple[int, int, int, int]] = {}
+
+    def visit(hwnd, _lparam) -> bool:
+        if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                found[int(hwnd)] = (rect.left, rect.top, rect.right, rect.bottom)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(visit), 0)
+    return found
+
+
 def list_windows(include_own: bool = False) -> list[Window]:
     """Visible top-level application windows, front-most first."""
     foreground = user32.GetForegroundWindow()

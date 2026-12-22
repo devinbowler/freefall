@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VP bench form</title>
+<!-- A made-up contact form for tests\live_task.py. What has been filled in is mirrored
+     in the window title, where the test reads it. Nothing is sent anywhere. -->
+<style>
+  body { margin: 0; font: 15px/1.45 "Segoe UI", sans-serif; background: #f6f7f9; color: #1c1f24; }
+  main { max-width: 640px; margin: 28px auto 80px; background: #fff; border: 1px solid #dfe3e8;
+         border-radius: 12px; padding: 24px 32px; }
+  label.field { display: block; margin: 14px 0 4px; font-weight: 600; }
+  input[type=text], input[type=email], input[type=tel], select, textarea {
+    width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px;
+    border: 1px solid #c6ccd4; border-radius: 8px; }
+  fieldset { border: 0; padding: 0; margin: 14px 0 0; }
+  legend { font-weight: 600; padding: 0; }
+  button { font: inherit; padding: 9px 18px; margin-top: 18px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Contact details</h1>
+  <form id="form">
+    <label class="field" for="name">Full name</label>
+    <input type="text" id="name" autocomplete="off">
+    <label class="field" for="email">Email address</label>
+    <input type="email" id="email" autocomplete="off">
+    <label class="field" for="phone">Phone number</label>
+    <input type="tel" id="phone" autocomplete="off">
+    <label class="field" for="state">State</label>
+    <select id="state">
+      <option value="">Choose a state</option>
+      <option>Alabama</option><option>Florida</option><option>Georgia</option>
+      <option>North Carolina</option><option>South Carolina</option><option>Tennessee</option>
+    </select>
+    <fieldset>
+      <legend>Preferred contact</legend>
+      <label><input type="radio" name="contact" value="email"> By email</label>
+      <label><input type="radio" name="contact" value="phone"> By phone</label>
+      <label><input type="radio" name="contact" value="post"> By post</label>
+    </fieldset>
+    <p><label><input type="checkbox" id="news"> Send me the newsletter</label></p>
+    <label class="field" for="comments">Comments</label>
+    <textarea id="comments" rows="4"></textarea>
+    <button type="submit">Submit</button>
+  </form>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let submitted = 0;
+function show() {
+  const contact = document.querySelector("input[name=contact]:checked");
+  const parts = {name: $("name").value, email: $("email").value, phone: $("phone").value,
+                 state: $("state").value, contact: contact ? contact.value : "",
+                 news: $("news").checked ? "yes" : "no", comments: $("comments").value,
+                 submitted: submitted};
+  document.title = "VP bench form | " +
+    Object.entries(parts).map(([k, v]) => `${k}=${v}`).join(" | ") + " | end";
+}
+document.addEventListener("input", show);
+document.addEventListener("change", show);
+$("form").addEventListener("submit", e => { e.preventDefault(); submitted++; show(); });
+show();
+</script>
+</body>
+</html>

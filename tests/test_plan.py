@@ -9,6 +9,8 @@ tools and nothing else; that uses no plan usage and needs no sign-in. Run:
 """
 from __future__ import annotations
 
+import tempfile
+import pathlib
 import asyncio
 import base64
 import io
@@ -31,6 +33,7 @@ config.isolate_environment()
 from voicepilot.agent import AgentError
 from voicepilot.computer import Computer, Stopped, shot_size
 from voicepilot.config import Settings
+from voicepilot import turnlog
 from voicepilot.plan_agent import (ALLOWED_TOOLS, PLAN_DEEP_PROMPT, PLAN_PROMPT, TOOL_SPECS,
                                    PlanAgent, make_agent, tool_specs)
 
@@ -62,7 +65,7 @@ class PretendComputer(Computer):
         self.shots += 1
         return Image.new("RGB", size, (200, 204, 210)), f"Screenshot {size[0]}x{size[1]}."
 
-    def peek(self, size=(96, 54)):
+    def peek(self, size=(96, 54), area=None):
         return Image.new("L", size, 128)
 
     def _click(self, down, up, count, coordinate, text):
@@ -132,6 +135,7 @@ class RateLimitEvent:
         self.rate_limit_info = RateLimitInfo(resets_at)
 
 
+turnlog.PATH = pathlib.Path(tempfile.mkdtemp(prefix="vp-test-")) / "turns.jsonl"
 SCHEMAS = {name: schema for name, _description, schema in tool_specs(True)}
 
 
@@ -696,9 +700,9 @@ def test_sessions() -> None:
 def test_setup() -> None:
     print("what Claude Code is given")
     names = [name for name, _description, _schema in TOOL_SPECS]
-    check("thirteen tools: the computer and twelve helpers, none that opens pre-filled links",
+    check("fifteen tools: the computer and fourteen helpers, none that opens pre-filled links",
           names == ["computer", "open_app", "find_files", "open_path", "list_windows", "focus_window",
-                    "click_named", "find", "paste_text", "draw_strokes", "read_ui",
+                    "press", "set_text", "click_named", "find", "paste_text", "draw_strokes", "read_ui",
                     "switch_display", "confirm_with_user"])
     check("and one more for the quick model: handing careful work over",
           [name for name, _d, _s in tool_specs(True)] == names + ["hand_over"]
@@ -885,7 +889,7 @@ def test_real_claude_code() -> None:
     check("it starts, and connects to Voice Pilot's tools",
           len(servers) == 1 and servers[0]["name"] == "pc" and servers[0]["status"] == "connected",
           str(servers)[:300])
-    check("it sees exactly its fourteen tools",
+    check("it sees exactly its sixteen tools",
           [tool["name"] for tool in servers[0]["tools"]]
           == [name for name, _d, _s in tool_specs(True)])
     info = agent._submit(client.get_server_info()).result(timeout=30) or {}

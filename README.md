@@ -1,9 +1,9 @@
 # Freefall
 
 Tap a key (or say "Hey Freefall"), say what you want, and watch your PC do it. Freefall
-looks at the screen and works the way a person would: its pointer glides to each button,
-field and link and clicks it, and the text appears as it types. A small bar at the bottom
-of the screen shows it is there. (The project began as Voice Pilot, and its folders and
+looks at the screen and works in view: its pointer glides to each button, field and link,
+which is then pressed or filled in. A small bar at the bottom of the screen shows it is
+there. (The project began as Voice Pilot, and its folders and
 shortcut still carry that name.)
 
 ## The bar and the key
@@ -151,10 +151,15 @@ on the quick model.
 A slow connection used to make it give up: it waited three seconds for a page, showed
 Claude whatever was there, and Claude replied "it is still loading". Now:
 
-- **A page is used as soon as there is something of it to use.** Many sites never
+- **A page is used as soon as there is something of it to use**: a few buttons or fields,
+  or a fair part of it drawn (a logo on an empty page does not count). Many sites never
   finish loading as far as the browser is concerned (adverts, trackers, live
   connections), so "finished" is not waited for. A first version did wait for it, and
   sat for thirty seconds, twice, on chess.com: that is gone.
+- **What never stops moving is not waited for.** Before each look it waits for the window
+  to hold still, 0.6 s at most, or 1.5 s when a page may have opened. Only the window in
+  front counts, and a part of it that keeps changing (a banner, a video) is left out
+  after a quarter of a second.
 - **Nothing there yet is waited for.** When nothing of a page has arrived, or it has
   arrived blank, it waits (up to twelve seconds a step; the caption says *Waiting for
   the page*) and shows Claude the page the moment anything appears.
@@ -347,10 +352,25 @@ your plugins or connectors, and it keeps no transcript on disk. Rules your organ
 manages for Claude Code still apply.
 
 Each step, Claude gets a 1280-pixel screenshot plus a list of the active window's buttons,
-fields and links (read through Windows accessibility): those in view with their exact
-positions, so it clicks precise points instead of estimating from the picture, and the
-names of those scrolled out of view. With an API key, each action starts as soon as Claude
+fields and links (read through Windows accessibility). Each has a short name of its own
+(`e12`), and those in view their exact position. With an API key, each action starts as soon as Claude
 has finished writing it, while it is still writing the next.
+
+**Pressing and filling in, rather than clicking and typing.** With a control's short name
+Claude can `press` it or `set_text` in it. The pointer still glides there so you can
+follow, but the control itself is told to act, through Windows' accessibility interface:
+a press cannot miss, a field takes its whole text at once and is read back, and Claude is
+told what a box or field now says, so a whole form can be one decision. Where a control
+cannot do that (some rich editors, drawings, games), it is clicked and typed into as
+before. A password box is still refused, and checked again right before anything is put
+in a field.
+
+**Actions belong to the screen they were decided on.** Claude decides from a picture that
+is a few seconds old. If another window has come to the front since, or the window has
+moved, nothing more of that turn is done: Claude is shown the screen as it is now and goes
+on from there. If the page has moved under a click (a banner slid in, a row was added), the
+click goes to the button Claude meant, where it is now; if that button is gone and another
+is in its place, nothing is clicked.
 
 **Why it does not scroll around looking for things.** Each look at the screen is a round
 trip to Claude, which is where the time goes. So Claude can click controls by name:
@@ -372,6 +392,9 @@ a list of the steps so far.
 ## Files
 
 - `data\voicepilot.log` is the log; `data\settings.json` holds your settings.
+- `data\turns.jsonl` has a line for each decision Claude makes: how long the answer, the
+  actions, the wait for the screen and the screenshot took, and what it cost. Nothing you
+  said or typed is in it, and no window or button names.
 - `data\crash.log` is the black box. If a library crashes the app, where every thread was
   is written there. The log itself records an orderly end ("process ending") and every
   yes/no prompt shown and answered. A log that just stops, with nothing in either file,
@@ -398,7 +421,17 @@ a list of the steps so far.
   - `test_page.py`: clicking by name on a real page. Opens `tests\pages\menu.html` (a
     made-up food-ordering page) in a new Chrome or Edge window and works it with the real
     pointer for about ten seconds, then closes that window.
-  - `live_order.py`: the same page, ordered from by the real Claude with your API key
+  - `test_semantic.py`: pressing and filling in every kind of control, on a made-up page in
+    Chrome or Edge (`chrome` or `msedge` after the name) and in Calculator.
+  - `test_stale.py`: the page or the windows change between the screenshot and the action,
+    also in either browser.
+  - `live_task.py`: the benchmark. Ten fixed tasks (Wikipedia, YouTube, a Gmail draft, an
+    Outlook draft, a file, a Windows setting, a form, a food order, a set-up wizard,
+    Calculator) done by the real Claude on this desktop, timed, and judged by what is
+    really there afterwards. `--label NAME` names a run and `--compare` puts the runs side
+    by side. It takes the mouse for about five minutes and costs $1.50 to $2.50 with your
+    API key. The drafts are never sent, and are thrown away.
+  - `live_order.py`: the same page as `test_page.py`, ordered from by the real Claude with your API key
     (about 10 to 20 cents). Prints how long it took and how many decisions it needed.
   - `test_slow.py`: waiting for slow pages, in a real browser, against a deliberately slow
     web server on this PC (`tests\pages\slow_server.py`). About a minute.
@@ -416,3 +449,10 @@ a list of the steps so far.
   - `live_plan.py`: a real end-to-end check on your plan. Claude is shown a made-up picture
     instead of your screen and its clicks are only recorded. Uses a few requests' worth of
     plan usage.
+
+## Licence
+
+Apache License 2.0: see `LICENSE`. The way controls are pressed and filled in through
+Windows accessibility, and the rule that an action belongs to the screen it was decided on,
+come from [NVIDIA NOCA](https://github.com/NVIDIA/NOCA) (also Apache 2.0); `NOTICE` says
+exactly what was taken and how it was changed.

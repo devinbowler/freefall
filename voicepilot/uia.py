@@ -401,15 +401,23 @@ def snapshot(hwnd, include_text: bool = False, timeout: float = 2.0,
 P_AUTOMATION_ID, P_ARIA_PROPERTIES, P_FULL_DESCRIPTION = 30011, 30102, 30159
 _RELOAD_ID = "view_1003"
 _RELOAD_NAMES = {"reload", "refresh"}
+_USABLE = {50000, 50002, 50003, 50004, 50005, 50007, 50011, 50013}   # things to click or fill
 
 
-def page_state(hwnd, timeout: float = 0.8) -> dict:
+def page_state(hwnd, timeout: float = 1.0, light: bool = False) -> dict:
     """How far along the page in a Chromium browser window is.
 
-    Returns ``{"known", "loading", "committed", "error"}``: ``known`` is False when the
-    window has no reload button to go by (not a browser, or one this cannot read);
-    ``committed``: the new page has begun to arrive (something of it is on screen);
-    ``error``: the browser's own could-not-load page is showing.
+    Returns ``{"known", "loading", "committed", "error", "controls", "page"}``:
+    ``known`` is False when the window has no reload button to go by (not a browser, or
+    one this cannot read); ``committed``: the new page has begun to arrive; ``error``:
+    the browser's own could-not-load page is showing; ``controls``: how many things the
+    page itself has to click or fill in; ``page``: something that is the same for as
+    long as it is the same page. ``light`` leaves the counting out (``controls`` is 0).
+
+    ``loading`` alone says little about whether a page can be used. Measured 2026-12-21:
+    Gmail, YouTube and chess.com still said "loading" nine seconds in, long after they
+    could be used, and Outlook said it had finished three seconds before it showed
+    anything but its logo. The controls arriving is what tells.
 
     Raises UiaUnavailable if the window stalls."""
     def read(uia, mod) -> dict:
@@ -417,20 +425,21 @@ def page_state(hwnd, timeout: float = 0.8) -> dict:
         if root is None:
             raise UiaUnavailable("no such window")
         request = uia.CreateCacheRequest()
-        for prop in (P_TYPE, P_NAME, P_AUTOMATION_ID, P_ARIA_PROPERTIES, P_FULL_DESCRIPTION):
+        for prop in (P_TYPE, P_NAME, P_AUTOMATION_ID, P_ARIA_PROPERTIES, P_FULL_DESCRIPTION,
+                     P_RUNTIME_ID):
             request.AddProperty(prop)
         wanted = uia.CreateOrCondition(uia.CreatePropertyCondition(P_TYPE, 50000),
                                        uia.CreatePropertyCondition(P_TYPE, 50030))
         found = root.FindAllBuildCache(TREE_SCOPE_DESCENDANTS, wanted, request)
         reload_text: str | None = None      # the toolbar's reload button, by its id
         by_name: str | None = None          # ... or, failing that, by its name
-        documents = 0
+        document = None
         busy = error = False
         for index in range(found.Length):
             element = found.GetElement(index)
             if element.CachedControlType == 50030:
-                documents += 1
-                if documents == 1:
+                if document is None:
+                    document = element
                     busy = "busy=true" in str(_cached(element, P_ARIA_PROPERTIES) or "")
                 continue
             ident = str(_cached(element, P_AUTOMATION_ID) or "")
@@ -439,16 +448,31 @@ def page_state(hwnd, timeout: float = 0.8) -> dict:
             elif ident == _RELOAD_ID:
                 if reload_text is None:
                     reload_text = str(_cached(element, P_FULL_DESCRIPTION) or "")
-            elif (by_name is None and not documents
+            elif (by_name is None and document is None
                   and (element.CachedName or "").strip().lower() in _RELOAD_NAMES):
                 by_name = str(_cached(element, P_FULL_DESCRIPTION) or "")
         if reload_text is None:
             reload_text = by_name
+        page: tuple = ()
+        controls = 0
+        if document is not None:
+            try:
+                page = tuple(_cached(document, P_RUNTIME_ID) or ())
+            except TypeError:
+                page = ()
+            if not light:
+                try:
+                    controls = document.FindAll(
+                        TREE_SCOPE_DESCENDANTS, _type_condition(uia, _USABLE)).Length
+                except Exception as err:
+                    log.debug("could not count the page's controls: %s", err)
         if reload_text is None:
-            return {"known": False, "loading": False, "committed": True, "error": False}
+            return {"known": False, "loading": False, "committed": True, "error": False,
+                    "controls": controls, "page": page}
         stopping = reload_text.strip().lower().startswith("stop")
-        return {"known": True, "loading": bool(stopping or busy or not documents),
-                "committed": documents > 0, "error": error and not stopping}
+        return {"known": True, "loading": bool(stopping or busy or document is None),
+                "committed": document is not None, "error": error and not stopping,
+                "controls": controls, "page": page}
     return _call(read, timeout)
 
 
@@ -538,6 +562,19 @@ def reveal(ref: str, timeout: float = 2.5) -> dict:
     return _call(work, timeout)
 
 
+def where(ref: str, timeout: float = 0.5) -> tuple[int, int, int, int] | None:
+    """Where a control is on the screen now; None if it is out of view. Raises
+    ControlGone if it is not there any more."""
+    def work(uia, mod):
+        element = _known(ref)
+        within = _Within(timeout)
+        if within.do("reading", lambda: element.CurrentIsOffscreen):
+            return None
+        r = within.do("reading", lambda: element.CurrentBoundingRectangle)
+        return r.left, r.top, r.right, r.bottom
+    return _call(work, timeout + 0.2)
+
+
 def state(ref: str, timeout: float = 0.6) -> str:
     """A control's setting right now ("checked", "selected", ...), or ""."""
     def work(uia, mod) -> str:
@@ -555,52 +592,266 @@ def state(ref: str, timeout: float = 0.6) -> str:
         return ""
 
 
-def activate(ref: str, timeout: float = 2.0) -> str:
-    """Press a control through accessibility itself, without the mouse: for one that
-    cannot be clicked because something floats over it. Returns how ("invoke",
-    "toggle", ...) or "" if the control offers no way."""
+# -- working a control through its own pattern ------------------------------------
+#
+# Ported from NVIDIA NOCA's Windows semantic provider (Apache 2.0; see NOTICE):
+# controllers/computer_controller/platforms/windows/semantic.py at commit 1bcba60.
+# Changed: rewritten for this module's worker thread and refs; kept are its order of
+# patterns for a press, the checks on read-only values and leaf nodes, the second look
+# at "is this a password box" right before a value is set, the read-back afterwards, a
+# deadline looked at around every call, its reading of the error codes, and its rule
+# that a press which may have happened is never made again by another route.
+
+PAT_VALUE = 10002
+P_CAN_VALUE, P_VALUE_READ_ONLY, P_CAN_TEXT = 30043, 30046, 30040
+_E_ACCESS_DENIED, _E_NO_INTERFACE = 0x80070005, 0x80004002
+_E_NOT_ENABLED, _E_NOT_AVAILABLE = 0x80040200, 0x80040201
+_E_NOT_SUPPORTED, _E_INVALID_OPERATION, _E_TIMEOUT = 0x80040204, 0x80131509, 0x80131505
+_COLLAPSED, _EXPANDED, _LEAF = 0, 1, 3
+
+
+class ControlGone(UiaUnavailable):
+    """The control is not there any more: the page or window has changed."""
+
+
+class CannotDoThat(UiaUnavailable):
+    """The control is there, but does not offer this (or not now: it is disabled)."""
+
+
+class Protected(UiaUnavailable):
+    """A password box. Its value is never read or set."""
+
+
+class MaybeDone(UiaUnavailable):
+    """The program did not answer in time after being asked to act. It may have acted
+    (a button that opens a dialog can hold its answer back until the dialog closes),
+    so the same thing must not be tried again another way."""
+
+
+def _explain(err: Exception, what: str) -> UiaUnavailable:
+    code = getattr(err, "hresult", None)
+    if code is None and getattr(err, "args", None) and isinstance(err.args[0], int):
+        code = err.args[0]
+    code = (code or 0) & 0xFFFFFFFF
+    if code == _E_NOT_AVAILABLE:
+        return ControlGone("that control is not there any more")
+    if code == _E_NOT_ENABLED:
+        return CannotDoThat("that control is disabled")
+    if code in (_E_NOT_SUPPORTED, _E_NO_INTERFACE, _E_INVALID_OPERATION):
+        return CannotDoThat(f"that control does not take {what}")
+    if code == _E_ACCESS_DENIED:
+        return UiaUnavailable("Windows does not allow it: that program runs as administrator")
+    if code == _E_TIMEOUT:
+        return MaybeDone("the program did not answer in time")
+    return UiaUnavailable(f"{what} failed ({type(err).__name__} {code:#x})")
+
+
+class _Within:
+    """The deadline of one request, looked at before and after every call into the
+    other program."""
+
+    def __init__(self, seconds: float) -> None:
+        self.end = time.monotonic() + seconds
+
+    def do(self, what: str, call, acts: bool = False):
+        if time.monotonic() >= self.end:
+            raise UiaUnavailable("the window did not answer in time")
+        try:
+            value = call()
+        except UiaUnavailable:
+            raise
+        except Exception as err:
+            raise _explain(err, what) from None
+        if acts and time.monotonic() >= self.end:
+            raise MaybeDone("the program did not answer in time")
+        return value
+
+
+def _known(ref: str):
+    element = _element(ref)
+    if element is None:
+        raise ControlGone("that control is no longer known")
+    return element
+
+
+def _pattern(within: _Within, element, mod, number: int, interface: str):
+    raw = within.do(interface, lambda: element.GetCurrentPattern(number))
+    if not raw:
+        raise CannotDoThat(f"that control does not take {interface}")
+    return within.do(interface, lambda: raw.QueryInterface(
+        getattr(mod, f"IUIAutomation{interface}Pattern")))
+
+
+def _is_protected(element) -> bool:
+    try:
+        return bool(element.CurrentIsPassword)
+    except Exception:
+        return True                 # cannot tell: treat it as one
+
+
+def _ask(fn, timeout: float):
+    """:func:`_call` for something that acts: no answer in time means it may have."""
+    try:
+        return _call(fn, timeout)
+    except UiaUnavailable as err:
+        if type(err) is UiaUnavailable and "in time" in str(err):
+            raise MaybeDone(str(err)) from None
+        raise
+
+
+def describe(ref: str, timeout: float = 0.8) -> dict:
+    """A control as it is now: ``name, type, enabled, protected, takes_value,
+    read_only, role, editable, multiline, value`` (never the value of a password box). Raises ControlGone if it has gone."""
+    def work(uia, mod) -> dict:
+        element = _known(ref)
+        within = _Within(timeout)
+        kind = within.do("reading", lambda: element.CurrentControlType)
+        protected = _is_protected(element)
+        get = element.GetCurrentPropertyValue
+        takes_value = bool(within.do("reading", lambda: get(P_CAN_VALUE)))
+        return {
+            "name": (within.do("reading", lambda: element.CurrentName) or "").strip(),
+            "type": _TYPES.get(kind, "Control"),
+            "enabled": bool(within.do("reading", lambda: element.CurrentIsEnabled)),
+            "protected": protected,
+            "takes_value": takes_value,
+            "read_only": takes_value and bool(within.do("reading", lambda: get(P_VALUE_READ_ONLY))),
+            "role": str(within.do("reading", lambda: get(P_ARIA_ROLE)) or ""),
+            # A box that can be typed in, as opposed to a drop-down that is only chosen from.
+            "editable": bool(within.do("reading", lambda: get(P_CAN_TEXT))),
+            "multiline": "multiline=true" in str(
+                within.do("reading", lambda: get(P_ARIA_PROPERTIES)) or ""),
+            "value": "" if protected or not takes_value else str(
+                within.do("reading", lambda: get(P_VALUE)) or ""),
+        }
+    return _call(work, timeout + 0.3)
+
+
+def press(ref: str, timeout: float = 2.0) -> str:
+    """Press a control through its own pattern: Invoke, or else Toggle, or else
+    SelectionItem, or else ExpandCollapse. Returns what was done ("invoke", "toggle",
+    "select", "expand", "collapse"), or "" when it offers none of them, in which case
+    nothing was done. Raises MaybeDone when it cannot be told whether it was."""
     def work(uia, mod) -> str:
-        element = _element(ref)
-        if element is None:
-            raise UiaUnavailable("that control is no longer known")
+        element = _known(ref)
+        within = _Within(timeout)
+        if not within.do("reading", lambda: element.CurrentIsEnabled):
+            raise CannotDoThat("that control is disabled")
         get = element.GetCurrentPropertyValue
 
-        def use(pattern_id: int, interface: str, method: str) -> None:
-            pattern = element.GetCurrentPattern(pattern_id)
-            getattr(pattern.QueryInterface(getattr(mod, interface)), method)()
+        def offers(prop: int) -> bool:
+            return bool(within.do("reading", lambda: get(prop)))
 
-        try:
-            if get(P_CAN_INVOKE):
-                use(PAT_INVOKE, "IUIAutomationInvokePattern", "Invoke")
-                return "invoke"
-        except Exception as err:
-            log.debug("invoke failed: %s", err)
-        try:
-            if get(P_CAN_TOGGLE):
-                before = get(P_TOGGLE_STATE)
-                use(PAT_TOGGLE, "IUIAutomationTogglePattern", "Toggle")
-                # Some web toggles accept this and do nothing: believe it only if it shows.
-                deadline = time.monotonic() + 0.3
-                while time.monotonic() < deadline:
-                    if get(P_TOGGLE_STATE) != before:
-                        return "toggle"
-                    time.sleep(0.03)
-        except Exception as err:
-            log.debug("toggle failed: %s", err)
-        try:
-            if get(P_CAN_SELECT):
-                use(PAT_SELECT, "IUIAutomationSelectionItemPattern", "Select")
-                return "select"
-        except Exception as err:
-            log.debug("select failed: %s", err)
-        try:
-            pattern = element.GetCurrentPattern(PAT_LEGACY)
-            legacy = pattern.QueryInterface(mod.IUIAutomationLegacyIAccessiblePattern)
-            if legacy.CurrentDefaultAction:
-                legacy.DoDefaultAction()
-                return "default action"
-        except Exception as err:
-            log.debug("default action failed: %s", err)
+        if offers(P_CAN_INVOKE):
+            pattern = _pattern(within, element, mod, PAT_INVOKE, "Invoke")
+            within.do("a press", pattern.Invoke, acts=True)
+            return "invoke"
+        if offers(P_CAN_TOGGLE):
+            pattern = _pattern(within, element, mod, PAT_TOGGLE, "Toggle")
+            within.do("a press", pattern.Toggle, acts=True)
+            return "toggle"
+        if offers(P_CAN_SELECT):
+            pattern = _pattern(within, element, mod, PAT_SELECT, "SelectionItem")
+            within.do("being selected", pattern.Select, acts=True)
+            return "select"
+        if offers(P_CAN_EXPAND):
+            state = within.do("reading", lambda: get(P_EXPAND_STATE))
+            if state != _LEAF:
+                pattern = _pattern(within, element, mod, PAT_EXPAND, "ExpandCollapse")
+                if state == _EXPANDED:
+                    within.do("being closed", pattern.Collapse, acts=True)
+                    return "collapse"
+                within.do("being opened", pattern.Expand, acts=True)
+                return "expand"
         return ""
+    return _ask(work, timeout + 0.3)
 
-    return _call(work, timeout)
+
+def focus(ref: str, timeout: float = 1.0) -> bool:
+    """Give a control the keyboard. False if it did not take it."""
+    def work(uia, mod) -> bool:
+        element = _known(ref)
+        within = _Within(timeout)
+        if not (within.do("reading", lambda: element.CurrentIsEnabled)
+                and within.do("reading", lambda: element.CurrentIsKeyboardFocusable)):
+            return False
+        within.do("the keyboard", element.SetFocus, acts=True)
+        end = time.monotonic() + 0.25
+        while time.monotonic() < end:
+            if within.do("reading", lambda: element.CurrentHasKeyboardFocus):
+                return True
+            time.sleep(0.02)
+        return False
+    return _call(work, timeout + 0.3)
+
+
+def set_value(ref: str, text: str, timeout: float = 2.0) -> str:
+    """Set a field's text through ValuePattern and return what it reads afterwards.
+    Never for a password box: that is checked here again, immediately before.
+
+    Believe only what is read back: a drop-down in Chromium accepts this and does
+    nothing. And do not use it on a web page's rich text editor at all: there the text
+    does appear, and reads back, but the page is sent no event, so an editor that keeps
+    its own copy (as Gmail's and Outlook's do) never hears of it."""
+    def work(uia, mod) -> str:
+        element = _known(ref)
+        within = _Within(timeout)
+        get = element.GetCurrentPropertyValue
+        if not within.do("reading", lambda: get(P_CAN_VALUE)):
+            raise CannotDoThat("that control does not take text")
+        if within.do("reading", lambda: get(P_VALUE_READ_ONLY)):
+            raise CannotDoThat("that field is read-only")
+        pattern = _pattern(within, element, mod, PAT_VALUE, "Value")
+        if _is_protected(element):
+            raise Protected("that is a password box")
+        within.do("text", lambda: pattern.SetValue(text), acts=True)
+        return _settled_value(within, element, text)
+    return _ask(work, timeout + 0.3)
+
+
+def same_text(one: str, other: str) -> bool:
+    """The same words, whatever happened to the line ends and the spaces around them."""
+    return " ".join(str(one).split()) == " ".join(str(other).split())
+
+
+def _settled_value(within: _Within, element, expected: str) -> str:
+    """A field's text, given a moment to become ``expected``."""
+    end = time.monotonic() + 0.3
+    while True:
+        value = str(within.do("reading", lambda: element.GetCurrentPropertyValue(P_VALUE)) or "")
+        if same_text(value, expected) or time.monotonic() >= end:
+            return value
+        time.sleep(0.03)
+
+
+def read_value(ref: str, expected: str = "", timeout: float = 0.8) -> str:
+    """A field's text now (waiting a moment for it to become ``expected``)."""
+    def work(uia, mod) -> str:
+        element = _known(ref)
+        if _is_protected(element):
+            raise Protected("that is a password box")
+        return _settled_value(_Within(timeout), element, expected)
+    return _call(work, timeout + 0.3)
+
+
+def activate(ref: str, timeout: float = 2.0) -> str:
+    """Press a control without the mouse, by any way it offers: :func:`press`, or for
+    old programs that have none of those patterns, their default action. Returns how,
+    or "" if there is no way."""
+    how = press(ref, timeout)
+    if how:
+        return how
+
+    def work(uia, mod) -> str:
+        element = _known(ref)
+        within = _Within(timeout)
+        pattern = _pattern(within, element, mod, PAT_LEGACY, "LegacyIAccessible")
+        if not within.do("reading", lambda: pattern.CurrentDefaultAction):
+            return ""
+        within.do("a press", pattern.DoDefaultAction, acts=True)
+        return "default action"
+
+    try:
+        return _ask(work, timeout + 0.3)
+    except CannotDoThat:
+        return ""

@@ -95,7 +95,7 @@ class Sketchpad(Computer):
         return self._screen(), (f"Screenshot {WIDTH}x{HEIGHT} of display 1 of 1. Active window: "
                                 "'Untitled - Sketchpad'.")
 
-    def peek(self, size=(96, 54)):
+    def peek(self, size=(96, 54), area=None):
         return Image.new("L", size, 128)
 
     def zoom(self, region):

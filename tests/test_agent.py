@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import sys
+import tempfile
 import threading
 import time
 
@@ -21,7 +23,7 @@ import httpx2
 
 from voicepilot import tools, uia, winapps
 from voicepilot import agent as agent_module
-from voicepilot import router, strokes
+from voicepilot import router, strokes, turnlog
 from voicepilot.agent import DEEP_PROMPT, PLAIN_PROMPT, SYSTEM_PROMPT, Agent, AgentError
 from voicepilot import computer as computer_module
 from voicepilot.computer import Computer, Stopped, ensure_dpi_aware, parse_combo
@@ -31,6 +33,8 @@ ensure_dpi_aware()
 # A request that cannot get through is normally tried again for a minute and a half.
 # Here a failure is to be seen at once, except in the checks of the trying-again itself.
 agent_module.RECONNECT_SECONDS = 0.0
+# The timing log these runs write goes to a folder of their own.
+turnlog.PATH = pathlib.Path(tempfile.mkdtemp(prefix="vp-test-")) / "turns.jsonl"
 
 
 # --------------------------------------------------------------- fake server
@@ -171,6 +175,7 @@ class Harness:
                            client=self.api.client())
         self.agent.executor.list_controls = False      # the controls list has its own test
         self.agent.executor.watch_pages = False        # nor is the real browser watched
+        self.agent.executor.bind_actions = False       # nor the real windows (own test)
         self.agent._front = lambda: (1, "A window")    # ... nor which window is in front
         winapps.open_url = lambda url, browser=None: (self.opened.append(("url", url, browser))
                                                        or f"Opened {url}.")
@@ -241,7 +246,7 @@ def test_happy_path() -> None:
     check("tools constant", r1["tools"] == r2["tools"] == r3["tools"])
     check("toolset entry has only a type", r1["tools"][0] == {"type": "computer_toolset_20260801"})
     check("custom tools stream eagerly", all(t.get("eager_input_streaming") is True
-                                             for t in r1["tools"][1:]) and len(r1["tools"]) == 14)
+                                             for t in r1["tools"][1:]) and len(r1["tools"]) == 16)
     check("clicking by name and searching the page are offered",
           {"click_named", "find"} <= {t.get("name") for t in r1["tools"]}
           and "click_named" in SYSTEM_PROMPT and "Never scroll to look for a control"
@@ -1150,71 +1155,102 @@ def test_slow_pages() -> None:
     comp = DryComputer()
     ex = tools.Executor(comp, lambda action, details: True, statuses.append)
     ex.list_controls = False
-    comp.peek = lambda size=(96, 54): Image.new("L", size, 128)      # a screen that is still
-    loading = {"known": True, "loading": True, "committed": False, "error": False}
-    arriving = dict(loading, committed=True)
-    loaded = dict(arriving, loading=False)
-    failed = dict(loaded, error=True)
-    blank = [False]
-    ex._blank = lambda: blank[0]
+    import numpy as np
+    plain = np.full((54, 96), 250, dtype=np.int16)          # a page with nothing on it
+    splash = plain.copy()
+    splash[25:29, 46:50] = 60                               # ... with a logo and nothing else
+    full = plain.copy()
+    full[8:40, 10:80] = 90                                  # ... with something to see
+    shown = [full]
+    ex._page_view = lambda: shown[0]
+    new = {"known": True, "loading": True, "committed": False, "error": False, "controls": 0,
+           "page": ()}
+    arriving = dict(new, committed=True, page=(2,))         # begun, nothing to click yet
+    usable = dict(arriving, controls=9)                     # still loading, but usable
+    loaded = dict(usable, loading=False)
+    failed = dict(loaded, error=True, controls=2)
+    old = dict(loaded, page=(1,))                           # the page that was there before
 
     def play(*states):
         left = list(states)
-        ex.page_state = lambda: left.pop(0) if len(left) > 1 else left[0]
+        ex.page_state = lambda light=False: left.pop(0) if len(left) > 1 else left[0]
 
-    fast = settings_for(tools, PAGE_BLANK=0.3, PAGE_PATIENCE=1.2, PAGE_ERROR_WAITS=(0.05, 0.05))
+    def timed(**how):
+        began = time.perf_counter()
+        note = ex.wait_for_page(**how)
+        return note, time.perf_counter() - began
+
+    fast = settings_for(tools, PAGE_BLANK=0.3, PAGE_PATIENCE=1.2, PAGE_TURN=0.8,
+                        PAGE_ERROR_WAITS=(0.05, 0.05))
     with fast:
         play(None)
         check("a window that is not a browser is not waited on", ex.wait_for_page(True) == "")
-        play(loaded)
-        check("nor a page that has loaded", ex.wait_for_page(True) == "" and not comp.did)
-        play(arriving)
-        began = time.perf_counter()
-        note = ex.wait_for_page(may_reload=True)
-        check("a page that shows something is used at once, however long the rest of it "
-              "takes: no waiting, no reload, not a word",
-              note == "" and not comp.did and time.perf_counter() - began < 0.1,
-              f"{note!r} {time.perf_counter() - began:.2f}s")
-        play(loading, loading, loading, arriving)
-        began = time.perf_counter()
-        note = ex.wait_for_page(may_reload=True)
-        took = time.perf_counter() - began
-        check("a page of which nothing has arrived is waited for, until something has",
-              note == "" and not comp.did and 0.5 < took < 1.2, f"{note!r} {took:.2f}s")
+        play(usable)
+        note, took = timed(may_reload=True)
+        check("a page with things to click is used at once, however long the rest of it takes",
+              note == "" and not comp.did and took < 0.1, f"{note!r} {took:.2f}s")
+        shown[0] = plain
+        play(new, new, new, new, usable)
+        note, took = timed(may_reload=True)
+        check("a page of which nothing has arrived is waited for, until it can be used",
+              note == "" and not comp.did and 0.3 < took < 1.2, f"{note!r} {took:.2f}s")
+        shown[0] = splash
+        play(*[dict(arriving, loading=False)] * 5, usable)
+        note, took = timed(may_reload=True)
+        check("a logo on an empty page is not a page, even if it says it has loaded",
+              note == "" and 0.4 < took < 1.2 and not comp.did, f"{note!r} {took:.2f}s")
+        shown[0] = full
+        play(dict(arriving, loading=False))
+        note, took = timed()
+        check("one that shows plenty but lists no controls (a picture, a game) is soon used",
+              note == "" and took < 0.8, f"{note!r} {took:.2f}s")
+        with settings_for(tools, PAGE_PATIENCE=5.0):
+            play(new)
+            note, took = timed()
+        check("as is one the browser will not own up to, once it can be seen",
+              note == "" and 0.8 < took < 2.8, f"{note!r} {took:.2f}s")
+        shown[0] = splash
+        play(dict(arriving, loading=False, controls=1))
+        note, took = timed()
+        check("and a small, plain page that has loaded", note == "" and took < 1.1,
+              f"{note!r} {took:.2f}s")
 
-        blank[0] = True
+        play(dict(old, loading=True), dict(old, loading=True), dict(old, loading=True), usable)
+        note, took = timed(before=old)
+        check("after a link is pressed, the old page is not mistaken for the new one",
+              note == "" and took > 0.3, f"{note!r} {took:.2f}s")
+        play(dict(old, loading=True))
+        note, took = timed(before=dict(old, loading=True))
+        check("on a page that is always loading, a press that opens nothing is not waited on",
+              note == "" and took < 0.1, f"{note!r} {took:.2f}s")
+        note, took = timed(before=old)
+        check("a next page that does not come: the model is told what it is looking at",
+              "still on its way" in note and 0.7 < took < 1.4, f"{note!r} {took:.2f}s")
+
+        shown[0] = plain
         play(arriving)
         note = ex.wait_for_page(may_reload=True)
-        check("one that arrives blank and stays blank is reloaded, once",
+        check("a page that arrives blank and stays blank is reloaded, once",
               comp.did == [("key", "F5")], str(comp.did))
         check("and if there is still nothing, the model is told to wait, not to give up",
-              "Nothing of the page has appeared" in note and "a reload" in note
+              "next to nothing of the page" in note and "a reload" in note
               and "rather than giving up" in note, note)
         comp.did.clear()
         note = ex.wait_for_page(may_reload=False)
         check("a page reached by submitting something is never reloaded",
-              not comp.did and "Nothing of the page has appeared" in note, f"{comp.did} {note}")
-
-        def after_reload():
-            blank[0] = not comp.did
-            return arriving
-
-        ex.page_state = after_reload
+              not comp.did and "next to nothing of the page" in note, f"{comp.did} {note}")
+        ex.page_state = lambda light=False: usable if comp.did else arriving
         note = ex.wait_for_page(may_reload=True)
         check("a reload that brings the page is simply carried on from",
               comp.did == [("key", "F5")] and note == "", f"{comp.did} {note!r}")
         comp.did.clear()
-        blank[0] = False
-
-        play(loading)
-        began = time.perf_counter()
-        note = ex.wait_for_page(may_reload=True)
+        play(new)
+        note, took = timed(may_reload=True)
         check("nothing at all arriving is given a few seconds, and never a reload",
-              not comp.did and "Nothing of the page has appeared" in note
-              and tools.PAGE_PATIENCE <= time.perf_counter() - began < tools.PAGE_PATIENCE + 1,
-              note)
+              not comp.did and "next to nothing of the page" in note
+              and tools.PAGE_PATIENCE <= took < tools.PAGE_PATIENCE + 1, note)
 
-        ex.page_state = lambda: loaded if comp.did else failed
+        ex.page_state = lambda light=False: loaded if comp.did else failed
         note = ex.wait_for_page(may_reload=True)
         check("the browser's could-not-load page is tried again",
               comp.did == [("key", "F5")] and note == "", f"{comp.did} {note}")
@@ -1230,10 +1266,48 @@ def test_slow_pages() -> None:
     check("the user sees what it is waiting for", "Reloading the page" in statuses
           and "Trying the page again" in statuses, str(statuses))
 
+    # What never stops moving is not waited for (stillness.py).
+    comp.active_area = lambda: (0, 0, 960, 540)
+    started = time.perf_counter()
+
+    def advert(img, t):
+        for n in range(3):
+            x = int((((t + 0.8 * n) / 2.4) % 1) * 108) - 12
+            img.paste(60 + 40 * n, (max(x, 0), 2, max(min(x + 11, 96), 1), 9))
+        return img
+
+    comp.peek = lambda size=(96, 54), area=None: advert(
+        Image.new("L", size, 240), time.perf_counter() - started)
+
+    def settled(*args, **more) -> float:
+        began = time.perf_counter()
+        ex.settle(*args, **more)
+        return time.perf_counter() - began
+
+    first = settled(3.0, still_for=0.2, new_page=True)
+    again = settled(3.0, still_for=0.2, new_page=True)
+    check("a moving advert is learnt about, and then left out",
+          first < 1.6 and again < 0.8, f"first {first:.2f}s, again {again:.2f}s")
+    drawing = time.perf_counter()
+
+    def with_page(size=(96, 54), area=None):
+        now = time.perf_counter()
+        img = advert(Image.new("L", size, 240), now - started)
+        for n in range(5):                      # a page drawn below it over 0.6 s
+            if now - drawing > n * 0.15:
+                img.paste(90 + 20 * n, (8, 16 + n * 7, 80, 21 + n * 7))
+        return img
+
+    comp.peek = with_page
+    took = settled(3.0, still_for=0.2, new_page=True)
+    check("while a page being drawn behind it still is waited for", 0.6 < took < 1.6, f"{took:.2f}s")
+    comp.peek = lambda size=(96, 54), area=None: Image.new("L", size, 128)
+    check("a still window is passed at once", settled(tools.SETTLE) < 0.3)
+
     # A wait the model asks for: for something to happen.
     frames = {"at": 0.0}
 
-    def screen(size=(96, 54)):
+    def screen(size=(96, 54), area=None):
         shade = 128
         if frames["at"] and time.perf_counter() >= frames["at"]:
             shade = 40                  # the other side has moved: part of the screen differs
@@ -1242,6 +1316,7 @@ def test_slow_pages() -> None:
         return img
 
     comp.peek = screen
+    ex.page_state = lambda light=False: None
     began = time.perf_counter()
     said = ex._smart_wait(1.0)
     check("on a screen where nothing happens, a wait runs its length and says so",
@@ -1253,6 +1328,23 @@ def test_slow_pages() -> None:
     took = time.perf_counter() - began
     check("when something does (the opponent moves), it returns as soon as that has settled",
           0.7 < took < 1.6 and "the screen changed" in said, f"{took:.2f}s {said}")
+    shown[0] = splash
+    frames["at"] = time.perf_counter() + 0.3
+    ready_at = time.perf_counter() + 1.5
+    ex.page_state = lambda light=False: usable if time.perf_counter() > ready_at else arriving
+
+    def loading_page(size=(96, 54), area=None):
+        img = screen(size, area)
+        if time.perf_counter() > ready_at:
+            img.paste(90, (30, 20, 80, 50))
+        return img
+
+    comp.peek = loading_page
+    began = time.perf_counter()
+    said = ex._smart_wait(6.0)
+    took = time.perf_counter() - began
+    check("and in a browser, not at the splash screen but at the page", 1.5 < took < 2.6
+          and "the screen changed" in said, f"{took:.2f}s {said}")
 
     # Which pages may be loaded again: those that were opened, not those sent to.
     def asked(*steps) -> str:
@@ -1290,6 +1382,289 @@ def test_slow_pages() -> None:
           "confirm_with_user (\"Accept" in SYSTEM_PROMPT and "do not stop the task" in SYSTEM_PROMPT)
     check("and no longer told never to wait",
           "Never add wait or screenshot actions" not in SYSTEM_PROMPT)
+
+
+def test_by_ref() -> None:
+    print("press and set_text (the parts that need no real window)")
+    controls = {
+        "e1": {"name": "Next", "type": "Button"},
+        "e2": {"name": "Send", "type": "Button"},
+        "e3": {"name": "Bold", "type": "Button"},
+        "e4": {"name": "Subject", "type": "Edit", "takes_value": True, "role": "textbox"},
+        "e5": {"name": "PIN", "type": "Edit", "takes_value": True, "protected": True},
+        "e6": {"name": "Body", "type": "Edit", "takes_value": True, "role": "textbox",
+               "multiline": True},
+        "e7": {"name": "Old button", "type": "Button"},
+        "e8": {"name": "Save", "type": "Button"},
+        "e9": {"name": "Total", "type": "Edit", "takes_value": True, "read_only": True}}
+    done: list[tuple] = []
+    values: dict[str, str] = {}
+
+    def describe(ref, timeout=0.8):
+        if ref not in controls:
+            raise uia.ControlGone("gone")
+        return {"enabled": True, "protected": False, "takes_value": False, "read_only": False,
+                "role": "", "editable": True, "multiline": False, "value": values.get(ref, ""),
+                **controls[ref]}
+
+    def press(ref, timeout=2.0):
+        if ref == "e8":
+            raise uia.MaybeDone("the program did not answer in time")
+        done.append(("press", ref))
+        return "" if ref == "e7" else "toggle" if ref == "e3" else "invoke"
+
+    def set_value(ref, text, timeout=2.0):
+        done.append(("set", ref, text))
+        values[ref] = text
+        return text
+
+    names = ("describe", "press", "set_value", "focus", "reveal", "state", "read_value")
+    real = {name: getattr(uia, name) for name in names}
+    uia.describe, uia.press, uia.set_value = describe, press, set_value
+    uia.focus = lambda ref, timeout=1.0: done.append(("focus", ref)) or True
+    uia.reveal = lambda ref, timeout=2.5: {"point": (40, 50), "covered": False}
+    uia.state = lambda ref, timeout=0.6: "off" if ref == "e3" else ""
+    uia.read_value = lambda ref, expected="", timeout=0.8: expected
+    try:
+        def go(*steps, answer=True):
+            done.clear()
+            h = Harness([sse(list(steps)), sse([{"type": "text", "text": "Done."}], "end_turn")])
+            h.answer = answer
+            h.computer.point_at = lambda x, y: done.append(("point", x, y))
+            h.computer.click_point = lambda x, y: done.append(("mouse", x, y)) or "OK"
+            h.agent.stream_actions = False
+            h.run("go")
+            results = tool_results(h.api.requests[1])
+            return h, [(r["content"] if isinstance(r["content"], str) else r["content"][0]["text"],
+                        bool(r.get("is_error"))) for r in results]
+
+        _h, said = go(custom("t1", "press", ref="e1"))
+        check("press: the pointer goes there first, then the control itself is pressed",
+              done == [("point", 40, 50), ("press", "e1")] and "Pressed Button" in said[0][0], str(done))
+        _h, said = go(custom("t1", "press", ref="e7"))
+        check("one with no way to press it is clicked with the mouse",
+              done[-2:] == [("press", "e7"), ("mouse", 40, 50)], str(done))
+        _h, said = go(custom("t1", "press", ref="e8"))
+        check("one that may have been pressed is not pressed again another way",
+              ("mouse", 40, 50) not in done and "has not answered" in said[0][0]
+              and not said[0][1], str(said))
+        _h, said = go(custom("t1", "press", ref="e3"))
+        check("nor is a toggle that does not seem to move", done.count(("press", "e3")) == 1
+              and ("mouse", 40, 50) not in done and "still reads off" in said[0][0], str(said))
+        h, said = go(custom("t1", "press", ref="e2"), answer=False)
+        check("a Send button asks first, and a no means it is not pressed",
+              h.asked and "Send" in h.asked[0][0] and ("press", "e2") not in done
+              and said[0][1] and "declined" in said[0][0], str(said))
+        h, said = go(custom("t1", "press", ref="e2"))
+        check("and a yes means it is", ("press", "e2") in done and not said[0][1])
+        _h, said = go(custom("t1", "press", ref="e77"), custom("t2", "press", ref="e1"))
+        check("a ref from a page that has gone is refused, and what follows is not done",
+              said[0][1] and "not there any more" in said[0][0] and said[1][1]
+              and ("press", "e1") not in done, str(said))
+
+        _h, said = go(custom("t1", "set_text", ref="e4", text="Friday"))
+        check("set_text: the field is given the keyboard and its text, and says what it reads",
+              done == [("point", 40, 50), ("focus", "e4"), ("set", "e4", "Friday")]
+              and "now reads: Friday" in said[0][0], f"{done} {said}")
+        h, said = go(custom("t1", "set_text", ref="e6", text="Dear all,\nsee you there."))
+        check("a rich text editor is filled in with the keyboard, line ends pasted",
+              not any(step[0] == "set" for step in done)
+              and ("key", "ctrl+a") in h.computer.did
+              and ("paste", "Dear all,\nsee you there.") in h.computer.did, str(h.computer.did))
+        h, said = go(custom("t1", "set_text", ref="e5", text="1234"))
+        check("a password box is refused", said[0][1] and "password" in said[0][0].lower()
+              and not any(step[0] == "set" for step in done) and not h.computer.did)
+        _h, said = go(custom("t1", "set_text", ref="e9", text="1"))
+        check("and a read-only field", said[0][1] and "read-only" in said[0][0])
+        uia.set_value = lambda ref, text, timeout=2.0: "Friday 12"
+        _h, said = go(custom("t1", "set_text", ref="e4", text="Friday 12th of June"))
+        check("a field that made something else of it: said, not typed again",
+              "not exactly what was given" in said[0][0] and ("mouse", 40, 50) not in done, str(said))
+    finally:
+        for name, value in real.items():
+            setattr(uia, name, value)
+    check("the model is told to use refs first, and points only for what has none",
+          all(phrase in SYSTEM_PROMPT and phrase in DEEP_PROMPT for phrase in (
+              "use its ref: press for buttons", "set_text to fill in a field",
+              "Click a point only for what is not in the list")))
+
+
+def test_bound_to_the_screen() -> None:
+    print("actions belong to the screen they were decided on")
+    one, two = (11, (0, 0, 900, 600)), (22, (100, 100, 700, 500))
+    done = [{"type": "text", "text": "Done."}]
+    real = (uia.where, uia.reveal, winapps.places, tools.window_title)
+    winapps.places = lambda: {}
+    tools.window_title = lambda hwnd: {11: "First", 22: "Second"}.get(hwnd, "")
+
+    def go(*steps, fronts, controls=(), seen=None):
+        """Run one turn. ``fronts``: the window in front each time it is asked for (the
+        last one stays)."""
+        h = Harness([sse(list(steps)), sse(done, "end_turn")])
+        ex = h.agent.executor
+        ex.bind_actions = True
+        h.agent.stream_actions = False
+        left = list(fronts)
+        ex.front = lambda: left.pop(0) if len(left) > 1 else left[0]
+        winapps.places = lambda: dict(seen or {})
+        if controls:
+            ex.control_at = lambda x, y: controls[0]
+        h.run("go")
+        results = tool_results(h.api.requests[1])
+        said = [r["content"] if isinstance(r["content"], str) else r["content"][0]["text"]
+                for r in results]
+        return h, results, said
+
+    click = member("t1", "left_click", coordinate=[10, 10])
+    typing = member("t2", "type", text="hello")
+    try:
+        h, results, said = go(click, typing, fronts=[one])
+        check("on the same screen everything is done", len(h.computer.did) >= 2
+              and not any("Not done" in text for text in said), str(h.computer.did))
+        h, results, said = go(click, typing, fronts=[one, two])
+        check("another window has come to the front: the click is not made",
+              h.computer.did == [] and "the screen changed" in said[0] and "'Second'" in said[0],
+              f"{h.computer.did} {said}")
+        check("nothing after it either", results[1]["is_error"] and "hello" not in str(h.computer.did))
+        check("and the model is shown the screen as it is now", has_image(results[0]))
+        h, _r, said = go(typing, fronts=[one, two])
+        check("typing does not go to a window that was not there", h.computer.did == []
+              and "Not done" in said[0])
+        h, _r, said = go(click, fronts=[one, (11, (50, 0, 950, 600))])
+        check("a window that has moved: the click is not made", h.computer.did == []
+              and "moved or changed size" in said[0], str(said))
+        h, _r, said = go(custom("t1", "open_app", name="notepad"), typing, fronts=[one, two])
+        check("opening a program and typing into it, in one turn, is fine",
+              "hello" in str(h.computer.did) and "Not done" not in str(said), f"{h.computer.did} {said}")
+        h, _r, said = go(custom("t1", "open_app", name="notepad"),
+                         member("t2", "left_click", coordinate=[5, 5]), fronts=[one, two])
+        check("clicking a point in it is not: nobody has seen it yet",
+              "'click'" not in str(h.computer.did) and "Not done" in said[1], f"{h.computer.did} {said}")
+        h, _r, said = go(click, member("t2", "left_click", coordinate=[300, 300]),
+                         fronts=[one, one, two], seen={11: one[1], 22: two[1]})
+        check("a second window that was in the picture can be clicked on and then in",
+              "Not done" not in str(said) and len(h.computer.did) >= 2, f"{h.computer.did} {said}")
+        h, _r, said = go(click, typing, fronts=[None])
+        check("with nothing to go by (one of our own windows is in front) nothing is refused",
+              "Not done" not in str(said))
+
+        # The page moved under the point.
+        delete = {"name": "Delete", "type": "Button", "ref": "e5"}
+        uia.where = lambda ref, timeout=0.5: (0, 0, 40, 40)
+        h, _r, said = go(click, fronts=[one], controls=[delete])
+        check("a control that is still under the point is clicked there",
+              "had moved" not in said[0] and "'click'" in str(h.computer.did), str(said))
+        uia.where = lambda ref, timeout=0.5: (0, 300, 40, 340)
+        uia.reveal = lambda ref, timeout=2.5: {"point": (20, 320)}
+        h, _r, said = go(click, fronts=[one], controls=[delete])
+        check("one that has moved is clicked where it is now, though another of the same "
+              "name may be under the point", "had moved" in said[0]
+              and "[10, 10]" not in str(h.computer.did), f"{said} {h.computer.did}")
+
+        def gone(ref, timeout=0.5):
+            raise uia.ControlGone("gone")
+
+        uia.where = gone
+        there = [{"name": "Buy now", "type": "Button"}]
+        original = go
+
+        def with_there(found):
+            h = Harness([sse([click, typing]), sse(done, "end_turn")])
+            uia.element_at = lambda x, y, timeout=0.5: found
+            ex = h.agent.executor
+            ex.bind_actions, h.agent.stream_actions = True, False
+            ex.front, ex.control_at = (lambda: one), (lambda x, y: delete)
+            h.run("go")
+            return h, tool_results(h.api.requests[1])
+
+        h, results = with_there(there[0])
+        check("one that has gone, with something else in its place: not clicked",
+              h.computer.did == [] and "not at that point any more" in str(results[0]["content"]),
+              str(h.computer.did))
+        h, results = with_there({"name": "Delete", "type": "Button"})
+        check("one that the page has made anew in the same place is clicked",
+              "'click'" in str(h.computer.did))
+        send = {"name": "Send", "type": "Button", "ref": "e6"}
+        uia.where = lambda ref, timeout=0.5: (0, 300, 40, 340)
+        h, _r, said = go(click, fronts=[one], controls=[send])
+        check("a Send button that has moved still asks first",
+              h.asked and "Send" in h.asked[0][0], str(h.asked))
+    finally:
+        uia.where, uia.reveal, winapps.places, tools.window_title = real
+
+
+def test_beside_notifications() -> None:
+    print("the corner where Windows shows notifications")
+    comp = Computer()
+    m = comp._pick_monitor()
+    edge = m.left + m.width
+    kept = comp.beside_notifications((m.left, 0, edge, 500))
+    check("is left out when looking whether a page is empty",
+          kept[:2] == (m.left, 0) and kept[3] == 500 and kept[2] <= edge - 390, str(kept))
+    check("a window that does not reach it is seen whole",
+          comp.beside_notifications((m.left, 0, m.left + 400, 500)) == (m.left, 0, m.left + 400, 500))
+    kept = comp.beside_notifications((edge - 300, 0, edge, 500))
+    check("and one that is all there keeps half", kept[2] - kept[0] == 150, str(kept))
+
+
+def test_points_as_text() -> None:
+    print("a click point written as text")
+    read = tools._read_points
+    check("two numbers in brackets are read as the point they are",
+          read({"coordinate": "[720, 313]"}) == {"coordinate": [720.0, 313.0]}
+          and read({"start_coordinate": " [ 1.5,2 ] "}) == {"start_coordinate": [1.5, 2.0]})
+    check("a proper point is left alone", read({"coordinate": [7, 3]}) == {"coordinate": [7, 3]})
+    odd = ("[720]", "720, 313", "[720, 313, 4]", "[720, x]", "e12", "")
+    check("anything less plain is not guessed at",
+          all(read({"coordinate": text}) == {"coordinate": text} for text in odd))
+    h = Harness([sse([member("t1", "left_click", coordinate="[10, 20]")]),
+                 sse([{"type": "text", "text": "Done."}], "end_turn")])
+    h.run("click it")
+    check("and the click is made", not tool_results(h.api.requests[1])[0].get("is_error"))
+
+
+def test_which_are_listed() -> None:
+    print("a page with more controls than the list has room for")
+    pick = tools._which_to_list
+    check("all of them when there is room", pick(5, [2], 60) == [0, 1, 2, 3, 4])
+    chosen = pick(240, [3, 100, 236, 237], 60)
+    check("otherwise as many as there is room for, in the page's order",
+          len(chosen) == 60 and chosen == sorted(set(chosen)))
+    check("with every field to fill in", {3, 100, 236, 237} <= set(chosen))
+    check("what was added last (a message being written)", {238, 239} <= set(chosen))
+    check("and the beginning", {0, 1, 2} <= set(chosen))
+    check("a page of nothing but fields still fits", len(pick(200, list(range(200)), 60)) == 60)
+
+
+def test_timing_log() -> None:
+    print("one line of timing per turn")
+    turnlog.PATH.unlink(missing_ok=True)
+    h = Harness([sse([member("toolu_1", "left_click", coordinate=[10, 10]),
+                      member("toolu_2", "type", text="my secret plan")]),
+                 sse([custom("toolu_3", "find", query="")]),
+                 sse([{"type": "text", "text": "All done."}], "end_turn")])
+    h.run("write down my secret plan")
+    raw = turnlog.PATH.read_text(encoding="utf-8")
+    lines = [json.loads(line) for line in raw.splitlines()]
+    check("a line for every turn, the last one included",
+          [line["turn"] for line in lines] == [1, 2, 3]
+          and all(line["kind"] == "turn" and line["request"] == 1 for line in lines))
+    first = lines[0]
+    check("with where its time went", all(isinstance(first[part], (int, float)) for part in (
+        "whole_s", "model_s", "first_word_s", "actions_s", "between_s", "settle_s", "page_s",
+        "screenshot_s")) and first["whole_s"] >= first["model_s"], str(first))
+    check("which tools ran and whether they worked",
+          [(a["tool"], a["ok"]) for a in first["actions"]] == [("left_click", True), ("type", True)]
+          and lines[1]["actions"][0]["ok"] is False)
+    check("the tokens and the cost", first["tokens"] == {
+        "new": 1200, "cache_write": 300, "cache_read": 5000, "out": 40} and first["cost"] > 0)
+    check("and nothing of what was said or typed", "secret" not in raw and "All done" not in raw)
+    real, turnlog.PATH = turnlog.PATH, pathlib.Path("Z:/nowhere/at all/turns.jsonl")
+    try:
+        turnlog.write("turn", x=1)
+        check("a log that cannot be written stops nothing", True)
+    finally:
+        turnlog.PATH = real
 
 
 def test_drawing() -> None:
@@ -1476,14 +1851,14 @@ def test_controls_listed() -> None:
     first = h.api.requests[0]["messages"][0]["content"]
     check("opening turn: text, screenshot, controls",
           [b["type"] for b in first] == ["text", "image", "text"]
-          and 'Button "Compose" at [' in first[2]["text"], str(first[-1])[:200])
+          and 'e1 Button "Compose" at [' in first[2]["text"], str(first[-1])[:200])
     (res,) = tool_results(h.api.requests[1])
-    check("and after actions too", 'Button "Compose" at [' in res["content"][-1]["text"])
+    check("and after actions too", 'e1 Button "Compose" at [' in res["content"][-1]["text"])
     listing = first[2]["text"]
     check("a control's setting is shown", 'CheckBox "Starred" (checked) at [' in listing)
-    check("controls out of view are named, without a point",
-          listing.splitlines()[-1] == 'Out of view, further up or down (click_named scrolls to '
-                                      'them): "Older messages"; "Privacy"', listing)
+    check("controls out of view are named, with their refs and without a point",
+          listing.splitlines()[-1] == 'Out of view, further up or down (press scrolls to them): '
+                                      'e3 "Older messages"; e4 "Privacy"', listing)
     check("a click on a checkbox is known not to open a page",
           h.agent.executor.kind_at(*centre) == "CheckBox")
 
@@ -1497,7 +1872,9 @@ if __name__ == "__main__":
                      test_guards, test_session_reset, test_small_conversations,
                      test_always_on, test_click_named, test_typed_and_no_screenshot,
                      test_streamed_actions, test_words_while_working, test_routing,
-                     test_bad_connection, test_slow_pages,
+                     test_bad_connection, test_slow_pages, test_by_ref,
+                     test_bound_to_the_screen, test_beside_notifications,
+                     test_points_as_text, test_which_are_listed, test_timing_log,
                      test_drawing, test_pasting,
                      test_controls_listed):
             test()

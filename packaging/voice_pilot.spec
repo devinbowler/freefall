@@ -18,7 +18,7 @@ a = Analysis(
     [ROOT + "\\packaging\\voice_pilot.py"],
     pathex=[ROOT],
     binaries=collect_dynamic_libs("sherpa_onnx"),
-    datas=[(ROOT + "\\assets", "assets")],
+    datas=[(ROOT + "\\assets", "assets"), (ROOT + "\\LICENSE", "."), (ROOT + "\\NOTICE", ".")],
     hiddenimports=hidden,
     excludes=["claude_agent_sdk", "tkinter", "pytest", "pip", "PyInstaller"],
     noarchive=False,

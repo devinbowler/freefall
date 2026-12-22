@@ -262,7 +262,7 @@ def main() -> None:
         run(("click_named", {"names": ["Lentil Avocado Bowl"]}))
         page.wait(lambda s: s["open"] == "Lentil Avocado Bowl")
         listing = ex.screen_blocks()[-1]["text"]
-        line = next(l for l in listing.splitlines() if l.startswith('CheckBox "Arugula"'))
+        line = next(l for l in listing.splitlines() if 'CheckBox "Arugula"' in l)
         point = [int(v) for v in line.split(" at [")[1].rstrip("]").split(", ")]
         run(("left_click", {"coordinate": point}))
         check("a listed click point lands on its control",

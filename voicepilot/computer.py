@@ -135,6 +135,9 @@ advapi32.GetTokenInformation.argtypes = (
 advapi32.GetTokenInformation.restype = wintypes.BOOL
 
 
+NOTIFICATION_WIDTH = 396        # with its margin, on a display at 100%
+
+
 def ensure_dpi_aware() -> None:
     """Make this process per-monitor DPI aware so screenshot pixels == click pixels.
 
@@ -617,12 +620,41 @@ class Computer:
                 return m
         return next((m for m in monitors if m.primary), monitors[0])
 
+    def active_area(self) -> tuple[int, int, int, int]:
+        """The active window, as far as it is on the working display (left, top, right,
+        bottom); the whole display when there is no window worth the name."""
+        m = self._pick_monitor()
+        whole = (m.left, m.top, m.left + m.width, m.top + m.height)
+        hwnd = user32.GetForegroundWindow()
+        rect = wintypes.RECT()
+        if not hwnd or not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return whole
+        area = (max(rect.left, whole[0]), max(rect.top, whole[1]),
+                min(rect.right, whole[2]), min(rect.bottom, whole[3]))
+        return area if area[2] - area[0] >= 160 and area[3] - area[1] >= 120 else whole
+
+    def beside_notifications(self, area: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        """The same area without the strip at the right of the display where Windows
+        shows its notifications, which lie on top of whatever window is there. (At least
+        half the area is kept.)"""
+        m = self._pick_monitor()
+        scale = (user32.GetDpiForWindow(user32.GetForegroundWindow()) or 96) / 96
+        left, top, right, bottom = area
+        clear = m.left + m.width - round(NOTIFICATION_WIDTH * scale)
+        return left, top, min(right, max(clear, (left + right) // 2)), bottom
+
     def switch_display(self, index: int) -> str:
         monitors = list_monitors()
         if not any(m.index == index for m in monitors):
             raise InputError(f"there is no display {index}; displays are 1 to {len(monitors)}")
         self._pinned = index
         return f"Now looking at display {index} of {len(monitors)}. Take a screenshot to see it."
+
+    @property
+    def pinned(self) -> bool:
+        """Is the working display one chosen by switch_display, rather than the active
+        window's?"""
+        return self._pinned is not None
 
     def follow_active_window(self) -> None:
         self._pinned = None
@@ -680,12 +712,16 @@ class Computer:
         img, note = self.capture()
         return [image_block(img), {"type": "text", "text": note}]
 
-    def peek(self, size: tuple[int, int] = (96, 54)) -> Image.Image:
+    def peek(self, size: tuple[int, int] = (96, 54),
+             area: tuple[int, int, int, int] | None = None) -> Image.Image:
         """Tiny greyscale view of the working display, for noticing when it stops changing.
+        ``area``: only this part of the screen (left, top, right, bottom).
 
         Does not move the coordinate reference; only :meth:`capture` does that."""
-        m = self._pick_monitor()
-        shot = _raw_grab(m.left, m.top, m.width, m.height)
+        if area is None:
+            m = self._pick_monitor()
+            area = (m.left, m.top, m.left + m.width, m.top + m.height)
+        shot = _raw_grab(area[0], area[1], area[2] - area[0], area[3] - area[1])
         # A sparse grid of sample points is enough to notice change, and costs almost
         # nothing next to shrinking the whole picture (this runs many times a second).
         pixels = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
@@ -827,6 +863,15 @@ class Computer:
         pointer glides there in view, exactly as for a click the model aims itself."""
         return self._click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1, None, None,
                            screen=(int(sx), int(sy)))
+
+    def point_at(self, sx: int, sy: int) -> None:
+        """Glide the pointer to a screen point and pause there, as before a click, for
+        something that is then pressed without the mouse: the user sees what is worked."""
+        self._check_takeover()
+        self._glide_to(int(sx), int(sy))
+        self._dwell()
+        self._check_takeover()
+        self._pointer_event("click")
 
     def right_click(self, coordinate=None, text=None) -> str:
         return self._click(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 1, coordinate, text)

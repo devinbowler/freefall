@@ -24,7 +24,7 @@ import threading
 import time
 from typing import Callable
 
-from . import account, router, wake
+from . import account, router, turnlog, wake
 from .agent import AgentError, build_prompt, request_text
 from .computer import Computer, Stopped
 from .config import DATA_DIR, Settings
@@ -199,6 +199,7 @@ class PlanAgent:
         self._deep_at: float | None = None # when a careful request last finished
         self._deep_last: router.Engine | None = None
         self._deep_own = False             # is this request careful work in its own right?
+        self._handed_back = 0.0            # when the last result went back, for the timing log
         self._used = False                 # has the current session seen a request?
         self._pictures = 0                 # screenshots the current session has been sent
         self.heard_as = ""                 # set by the app: how the microphone came by it
@@ -282,6 +283,7 @@ class PlanAgent:
         self._tool_stop = None
         self._interrupt_sent = False
         self._busy = True
+        self._handed_back = time.perf_counter()
         try:
             since = None if self._deep_at is None else time.monotonic() - self._deep_at
             picked = router.pick("plan", text, settings.deep_work, since, self._deep_last)
@@ -545,7 +547,22 @@ class PlanAgent:
                      for index, step in enumerate(actions)]
         else:
             calls = [_Call("c0", name, dict(args))]
-        results, stopped = self.executor.run_batch(calls)
+        # (Claude Code runs the conversation here, so of the model's side only the time
+        # between handing back one result and being asked for the next is known.)
+        asked = time.perf_counter()
+        batch = self.executor.begin()
+        results, stopped = batch.finish(calls)
+        now = time.perf_counter()
+        turnlog.write("turn", request=self.commands + 1, model=self._model,
+                      effort=self.engine.effort, fast=False,
+                      model_s=asked - self._handed_back if self._handed_back else None,
+                      whole_s=now - (self._handed_back or asked),
+                      actions_s=batch.timing["actions"] - batch.between,
+                      between_s=batch.between, settle_s=batch.timing["settle"],
+                      page_s=batch.page, screenshot_s=batch.timing["screen"],
+                      actions=batch.steps,
+                      controls=self.executor.controls_read if batch.timing["screen"] else {})
+        self._handed_back = now
         if stopped is not None:
             self._tool_stop = stopped
         blocks, failed = to_mcp(calls, results, numbered=len(calls) > 1)

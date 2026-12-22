@@ -33,7 +33,7 @@ from typing import Callable
 
 import anthropic
 
-from . import router, wake, winapps
+from . import router, turnlog, wake, winapps
 from .computer import (MAX_IMAGE_EDGE, Computer, Stopped, list_monitors, user32,
                        window_title)
 from .config import FAST_MODE_MODELS, MODELS, Settings, env_credentials, get_api_key
@@ -89,6 +89,7 @@ How to work
 - When the user asks for a file, document or folder, call find_files with words from its name, then open the best match with open_path. Do not click through File Explorer looking for it. If the first search finds nothing, try fewer or different words before giving up.
 - open_app starts a program or brings it to the front; use it to get an app on screen instead of hunting through the Start menu. focus_window switches between open windows. Everything after that happens by clicking and typing.
 - After every turn the app itself waits until there is something of the page to see and the screen has stopped changing, then sends you a fresh screenshot with the window's controls. So do not add wait or screenshot actions as a matter of routine: just continue with the next actions.
+- Your actions belong to the screenshot they were decided on. If another window has come to the front since, or the window has moved, the app does not carry them out, says so, and shows you the screen as it is: just go on from there.
 - A page does not have to finish loading to be used. The moment the thing you need is on screen, use it, even while pictures, adverts or a spinner in the tab are still arriving: many sites never finish. Only when what you need is not there yet (a blank page, placeholder boxes where the content should be) do you call wait (2 to 5 seconds) and look again, for as long as it takes; reload (F5) only a page that has stayed blank or broken through a couple of waits, never one that is working, and never after submitting a form or a payment. Do not end your turn to say that something is loading: "it is still loading" is never a reply.
 - wait is for something you expect to happen: it returns as soon as the screen has changed and settled again, and otherwise after the seconds you gave. In a game, or anywhere something answers your move, make the move and call wait (3 seconds or so) in the same turn: you get the screen as it is after the answer. Never hold a key down to pass the time.
 - [[KEYS]]
@@ -98,10 +99,10 @@ How to work
   Gmail: press c for a new message (keyboard shortcuts may be off; then click Compose); To is focused: type the address, press Return, Tab to Subject, type, Tab to the body, type.
   Ordering and shopping sites: click_named the item; its options open in a dialog whose controls are then listed, in view or not; one click_named call with every option asked for and the add-to-cart button finishes it.
   If the result is not what you expected, the screenshot after the turn shows it, and you fix it then.
-- Do as much as you can in each turn. Before acting, plan the whole sequence; when the controls you need are already visible, do them all in one turn without stopping to look in between (for example: click To, type the address, click Subject, type it, click the body, type it). Stop to look only when the next step depends on something you cannot see yet, such as a page that has to load or a menu that has to open.
+- Do as much as you can in each turn. Before acting, plan the whole sequence; when the controls you need are already visible, do them all in one turn without stopping to look in between (for example: set_text on To and press Return, set_text on Subject, set_text on the body). Stop to look only when the next step depends on something you cannot see yet, such as a page that has to load or a menu that has to open.
 - Click a field before typing into it. Use keys the way a fast person does: Return to submit what you typed, Tab to the next field, Backspace and ctrl+a to correct text, Escape to close a menu.
-- Each screenshot comes with a list of the active window's controls: those in view with their exact click points, then the names of those out of view, further up or down the page. When the control you want is in view, click its listed point instead of estimating from the picture.
-- Never scroll to look for a control. click_named does the looking: give it names and it finds each control anywhere in the window or page, scrolls it into view and clicks it with the pointer, in the order given. It takes many names in one call, so when a task means several clicks on named things (the options of a food order, the boxes of a form, a row of filters), put them all in a single click_named call, followed by the button that confirms them, rather than one click per turn. When you are not sure what something is called or whether it is on the page, call find with a word or two; it searches the whole page, in view or not. Scroll only to read (about 10 notches, or Page_Down, moves one screenful), or when a long page that loads as it scrolls does not yet hold what you are after: then scroll a screenful or two and try the name again.
+- Each screenshot comes with a list of the active window's controls, each with a ref (such as e12): those in view with their exact click points, then those out of view, further up or down the page. When what you want is in the list, use its ref: press for buttons, links, checkboxes, options and tabs, set_text to fill in a field. They act on the control itself, so they cannot miss, whether or not it is in view or has moved, and set_text saves you the click and the clearing. Put several in one turn: a whole form is one set_text per field and one press per box, all together. A field that offers suggestions as you type (a recipient, a search box) takes set_text too, followed by Return. Click a point only for what is not in the list: a picture, a canvas, a map, a game board.
+- Never scroll to look for a control. For one that is not in the list, click_named does the looking: give it names and it finds each control anywhere in the window or page, scrolls it into view and clicks it with the pointer, in the order given. It takes many names in one call, so when a task means several clicks on named things (the options of a food order, the boxes of a form, a row of filters), put them all in a single click_named call, followed by the button that confirms them, rather than one click per turn. When you are not sure what something is called or whether it is on the page, call find with a word or two; it searches the whole page, in view or not. Scroll only to read (about 10 notches, or Page_Down, moves one screenful), or when a long page that loads as it scrolls does not yet hold what you are after: then scroll a screenful or two and try the name again.
 - To put in code, or any text longer than a few lines, use paste_text instead of type: it lands at once and exactly as written, where an editor that indents and closes brackets by itself mangles typed code. To draw freehand, use draw_strokes, with many strokes in one call.
 [[HANDOVER]]- The user speaks while you work. You may be started on the first part of what they are saying; the rest arrives inside <voice_request_update> tags with a later tool result, and that latest update is the full, current request. Do whatever it adds or changes, and do not redo what is already done. If you have finished before it arrives, it comes as the next request.
 - While the user is still speaking, do only the steps the rest of the sentence will not change: open the app or page, open a new message or form, fill in a recipient or field whose value is complete. Leave free text that is still being dictated (a subject, a message, a search, a name being spelled) until the request or an update says they have finished speaking, then type it in one go. End your turn when nothing more can be done until then.
@@ -381,6 +382,9 @@ class Agent:
         self.heard_as = ""          # set by the app: how the microphone came by the request
         self._first_word = 0.0      # seconds until the model's answer began to arrive
         self._sent = (0, 0.0)       # pictures and megabytes in the request just sent
+        self._usage: dict = {}      # tokens and cost of the turn just taken
+        self._request_no = 0        # requests since launch, and turns within this one:
+        self._turn_no = 0           # they tie the lines of the timing log together
 
     # -- public --------------------------------------------------------------------
 
@@ -428,6 +432,8 @@ class Agent:
         comp.pace = settings.cursor_speed
         comp.max_edge = min(settings.screenshot_max_edge, MAX_IMAGE_EDGE)
         self.executor.new_request()
+        self._request_no += 1
+        self._turn_no = 0
         prepared = time.perf_counter()
         client = self._get_client()
         engine = self._engine_for(text, continuing)
@@ -492,6 +498,7 @@ class Agent:
                     progressed = True
                     continue
                 model_time = time.perf_counter() - began
+                self._turn_no += 1
                 reason = response.stop_reason
                 if reason == "refusal":
                     details = getattr(response, "stop_details", None)
@@ -515,6 +522,7 @@ class Agent:
                 if reason == "pause_turn":
                     continue
                 if not calls:
+                    self._log_turn(model_time, None, model_time)
                     newer = self.executor.take_update()
                     if newer and not self._stop.is_set():
                         # The user said more while this turn was being written: carry on
@@ -545,6 +553,7 @@ class Agent:
                          "%.1f MB, first word after %.2fs", self._model,
                          len(calls), model_time, t["actions"], t["settle"], t["screen"],
                          done_time, self._sent[0], self._sent[1], self._first_word)
+                self._log_turn(model_time, batch, done_time)
                 self.messages.append({"role": "user", "content": results})
                 if stopped is not None:
                     raise stopped
@@ -588,6 +597,23 @@ class Agent:
                 self._deep_at = self._last_activity
                 self._deep_last = self.engine
                 self._deep_window = self._front()
+
+    def _log_turn(self, model_time: float, batch: Batch | None, whole: float) -> None:
+        """One line of the timing log (see turnlog.py)."""
+        line = {
+            "request": self._request_no, "turn": self._turn_no, "model": self._model,
+            "effort": self.engine.effort, "fast": self.engine.fast, "whole_s": whole,
+            "model_s": model_time, "first_word_s": self._first_word,
+            "pictures": self._sent[0], "sent_mb": self._sent[1], **self._usage}
+        if batch is not None:
+            line |= {
+                "actions_s": batch.timing["actions"] - batch.between,
+                "between_s": batch.between,
+                "settle_s": batch.timing["settle"], "page_s": batch.page,
+                "screenshot_s": batch.timing["screen"],
+                "actions": batch.steps,
+                "controls": self.executor.controls_read if batch.timing["screen"] else {}}
+        turnlog.write("turn", **line)
 
     # -- which engine ------------------------------------------------------------
 
@@ -1104,6 +1130,9 @@ class Agent:
         if getattr(usage, "speed", None) == "fast":
             cost *= 2
         self.spent += cost
+        self._usage = {"tokens": {"new": fresh, "cache_write": written, "cache_read": read,
+                                  "out": out}, "cost": round(cost, 5),
+                       "speed": getattr(usage, "speed", None), "stop": response.stop_reason}
         log.info("step: %d new + %d cached-write + %d cached-read in, %d out, stop=%s, "
                  "about $%.4f (running total about $%.2f)", fresh, written, read, out,
                  response.stop_reason, cost, self.spent)

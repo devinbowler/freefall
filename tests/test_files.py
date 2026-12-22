@@ -71,6 +71,10 @@ def test_guards() -> None:
         check(f"clicking {name!r} asks", risky_label({"name": name}) is not None)
     for name in ("Delete", "Buy now", "Reply", "Postpone", "Uninstall", "Sign out", "Discard"):
         check(f"clicking {name!r} does not ask", risky_label({"name": name}) is None)
+    for kind in ("Button", "Link", "MenuItem", "Control"):
+        check(f"a {kind} called Send asks", risky_label({"name": "Send", "type": kind}) is not None)
+    check("a box to tick does not, whatever it is called",
+          risky_label({"name": "Send me the newsletter", "type": "CheckBox"}) is None)
     check("Ctrl+Enter asks", risky_combo("ctrl+Return") is not None)
     check("Shift+Delete no longer asks", risky_combo("shift+Delete") is None)
     check("Enter in a chatbot asks", sends_in_chat("Return", "Claude")

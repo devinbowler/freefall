@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VP moving</title>
+<!-- Rows that look alike and a page that changes when told to, for tests\test_stale.py:
+     what happens to a click aimed at a screenshot that is out of date. What was pressed
+     is mirrored in the window title. -->
+<style>
+  body { margin: 0; font: 16px "Segoe UI", sans-serif; padding: 20px 40px; }
+  .row { display: flex; align-items: center; height: 60px; border-bottom: 1px solid #ddd; }
+  .row span { width: 260px; }
+  button { font: inherit; width: 150px; height: 40px; }
+  #controls { position: fixed; right: 30px; top: 20px; display: grid; gap: 8px; }
+  #controls button { width: 220px; }
+</style>
+</head>
+<body>
+<div id="controls">
+  <button id="add">Add a row on top</button>
+  <button id="remake">Make the rows again</button>
+  <button id="swap">Put something else there</button>
+</div>
+<label>Note <input id="note" aria-label="Note"></label>
+<div id="rows"></div>
+<script>
+let rows = ["Apple", "Pear", "Plum", "Cherry"], label = "Delete", pressed = [];
+const box = document.getElementById("rows"), note = document.getElementById("note");
+function show() { document.title = `VP moving | pressed=${pressed.join(",")} | note=${note.value} | rows=${rows.length} | end`; }
+function draw() {
+  box.innerHTML = rows.map(r => `<div class="row"><span>${r}</span><button data-r="${r}">${label}</button></div>`).join("");
+  box.querySelectorAll("button").forEach(b => b.onclick = () => { pressed.push(label + " " + b.dataset.r); show(); });
+  show();
+}
+document.getElementById("add").onclick = () => {       // the others stay the same elements
+  rows.unshift("New");
+  const row = document.createElement("div");
+  row.className = "row"; row.innerHTML = `<span>New</span><button data-r="New">Delete</button>`;
+  row.querySelector("button").onclick = () => { pressed.push("Delete New"); show(); };
+  box.prepend(row); show();
+};
+document.getElementById("remake").onclick = draw;
+document.getElementById("swap").onclick = () => { label = "Buy now"; draw(); };
+note.oninput = show;
+draw();
+</script>
+</body>
+</html>

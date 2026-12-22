@@ -130,8 +130,8 @@ def main() -> None:
         note = ex.wait_for_page(may_reload=True)
         took = time.perf_counter() - began
         print(f"      waited {took * 1000:.0f} ms on a page that never finishes loading")
-        check("it is used at once: no waiting, no reload, not a word",
-              took < 0.5 and note == "" and server.pages == 1, f"{took:.2f} {note!r} {server.pages}")
+        check("it is used almost at once: no reload, not a word",
+              took < 0.9 and note == "" and server.pages == 1, f"{took:.2f} {note!r} {server.pages}")
         # (The page changes itself 2.5 s after it appeared: "the other side has moved".)
         began = time.perf_counter()
         waited = ex._smart_wait(6)
@@ -179,7 +179,7 @@ def main() -> None:
         note = ex.wait_for_page(may_reload=False)
         took = time.perf_counter() - began
         check("that one is waited for a few seconds and never reloaded; the model is told",
-              server.pages == 1 and "Nothing of the page has appeared" in note
+              server.pages == 1 and "next to nothing of the page" in note
               and tools.PAGE_PATIENCE - 2 <= took < tools.PAGE_PATIENCE + 3,
               f"{server.pages} {took:.1f} {note!r}")
     finally:

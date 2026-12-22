@@ -1,0 +1,45 @@
+Freefall (Voice Pilot)
+Copyright 2026 Devin Bowler
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+----------------------------------------------------------------------
+
+This product includes work derived from NVIDIA-Labs Open Computer Agent (NOCA):
+
+  https://github.com/NVIDIA/NOCA
+  read at commit 1bcba6019da8d70424b801c494d4e33d4993fc68 (2026-12-21)
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Licensed under the Apache License, Version 2.0 (the same text as LICENSE).
+
+What was taken, and how it was changed:
+
+  voicepilot/uia.py
+    The way a control is worked through Windows UI Automation instead of the
+    mouse: which control pattern is used for a press and in what order (Invoke,
+    Toggle, SelectionItem, ExpandCollapse), leaving read-only values and leaf
+    nodes alone, checking again that a field is not a password box immediately
+    before its value is set, reading the value back afterwards, a deadline
+    checked around every call, and telling "that control has gone" apart from
+    "that control cannot do this" by the error Windows returns.
+    From controllers/computer_controller/platforms/windows/semantic.py.
+    Rewritten for this program's own worker thread and control list; no file
+    was copied.
+
+  voicepilot/tools.py
+    The idea that an action belongs to the screen it was decided on, and is
+    refused when that screen has changed (NOCA's state_id and resource epochs,
+    controllers/docs/computer.md). Written from the description; a much smaller
+    check than NOCA's.
+
+NOCA's own NOTICE reads:
+
+  NVIDIA-Labs Open Computer Agent (NOCA)
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+  This product includes software developed by NVIDIA CORPORATION & AFFILIATES and
+  third-party software. See THIRD_PARTY_NOTICES.md, THIRD_PARTY_DEPENDENCIES.csv,
+  THIRD_PARTY_NPM_DEPENDENCIES.csv, and third_party/licenses/ for third-party
+  attribution, licenses, and inventory scope.
+
+  (Those files are in NOCA's repository. Nothing they list is included here.)

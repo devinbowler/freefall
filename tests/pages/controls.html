@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VP controls</title>
+<!-- One of each kind of control, built the ways real sites build them, for
+     tests\test_semantic.py. Every control writes down which events reached it, so a
+     test can tell a press that worked from one that only said it did. The record is in
+     the window title: name=event,event;name=... -->
+<style>
+  body { margin: 0; font: 15px/1.4 "Segoe UI", sans-serif; background: #f6f7f9; }
+  main { max-width: 760px; margin: 20px auto 900px; background: #fff; padding: 18px 28px;
+         border: 1px solid #dfe3e8; border-radius: 12px; }
+  .row { margin: 10px 0; }
+  button, input, select, [role=button], [role=switch] { font: inherit; padding: 7px 12px; }
+  [role=button], [role=switch] { display: inline-block; border: 1px solid #999; border-radius: 8px;
+                                 cursor: pointer; }
+  [contenteditable] { border: 1px solid #999; padding: 8px; min-height: 40px; }
+  label { display: inline-block; min-width: 130px; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; height: 70px; background: #18324f; }
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><button id="plain">Plain button</button>
+    <div role="button" tabindex="0" id="aria">Aria button</div>
+    <button id="pointer">Pointer menu</button>
+    <button id="mouse">Mouse menu</button>
+    <button id="off" disabled>Disabled button</button></div>
+  <div class="row"><label><input type="checkbox" id="check"> Tick me</label>
+    <div role="switch" aria-checked="false" tabindex="0" id="switch">Airplane mode</div>
+    <button aria-pressed="false" id="pressed">Bold</button>
+    <button aria-pressed="false" id="liar">Stuck toggle</button></div>
+  <div class="row"><label><input type="radio" name="r" id="radio1"> First choice</label>
+    <label><input type="radio" name="r" id="radio2"> Second choice</label></div>
+  <div class="row"><button aria-expanded="false" aria-haspopup="menu" id="expand">More options</button>
+    <details id="details"><summary>Shipping details</summary>Two days.</details></div>
+  <div class="row"><label for="text">Your name</label><input id="text"></div>
+  <div class="row"><label for="tracked">Tracked field</label><input id="tracked"></div>
+  <div class="row"><label for="picky">Digits only</label><input id="picky" maxlength="5"></div>
+  <div class="row"><label for="fixed">Fixed field</label><input id="fixed" value="cannot change" readonly></div>
+  <div class="row"><label for="secret">Password</label><input id="secret" type="password"></div>
+  <div class="row"><label for="area">Notes</label><textarea id="area" rows="2" cols="40"></textarea></div>
+  <div class="row"><div contenteditable="true" role="textbox" aria-multiline="true" aria-label="Rich editor" id="rich"></div></div>
+  <div class="row"><label for="city">City</label><input id="city" role="combobox" aria-expanded="false" aria-autocomplete="list"></div>
+  <div class="row"><label for="pick">Size</label><select id="pick"><option>Small</option><option>Medium</option><option>Large</option></select></div>
+  <div style="height:900px"></div>
+  <div class="row"><button id="below">Far below</button></div>
+</main>
+<div id="bar"></div>
+<script>
+const seen = {};
+const $ = id => document.getElementById(id);
+const NAMES = ["pointerdown", "mousedown", "mouseup", "click", "keydown", "input", "change"];
+function show() {
+  const values = ["text", "tracked", "picky", "fixed", "area", "pick", "city"].map(i => `${i}:${$(i).value}`)
+    .concat([`rich:${$("rich").innerText.trim()}`, `secret:${$("secret").value.length}`,
+             `check:${$("check").checked}`, `radio:${$("radio2").checked ? 2 : $("radio1").checked ? 1 : 0}`,
+             `switch:${$("switch").getAttribute("aria-checked")}`, `bold:${$("pressed").getAttribute("aria-pressed")}`,
+             `expand:${$("expand").getAttribute("aria-expanded")}`, `details:${$("details").open}`,
+             `state:${tracked}`, `below:${(seen.below || []).includes("click")}`,
+             `liar:${(seen.liar || []).filter(e => e === "click").length}`]);
+  document.title = "VP controls | " + Object.entries(seen).map(([k, v]) => `${k}=${[...new Set(v)].join(",")}`).join(";") +
+    " | " + values.join(";") + " | end";
+}
+document.querySelectorAll("button, [role=button], [role=switch], input, textarea, select, [contenteditable], summary").forEach(el => {
+  const id = el.id || el.parentElement.id;
+  NAMES.forEach(name => el.addEventListener(name, () => { (seen[id] = seen[id] || []).push(name); setTimeout(show, 0); }));
+});
+$("switch").onclick = () => $("switch").setAttribute("aria-checked", $("switch").getAttribute("aria-checked") !== "true");
+$("pressed").onclick = () => $("pressed").setAttribute("aria-pressed", $("pressed").getAttribute("aria-pressed") !== "true");
+$("expand").onclick = () => $("expand").setAttribute("aria-expanded", $("expand").getAttribute("aria-expanded") !== "true");
+$("picky").addEventListener("input", () => { $("picky").value = $("picky").value.replace(/\D/g, ""); });
+// The way React keeps a field: only a change made through the browser's own setter, with an
+// input event after it, reaches the page's state.
+let tracked = "";
+$("tracked").addEventListener("input", e => { tracked = e.target.value; });
+$("details").addEventListener("toggle", show);
+setInterval(show, 250);      // (what a script changes without an event shows up too)
+$("rich").addEventListener("input", () => setTimeout(show, 0));
+show();
+</script>
+</body>
+</html>

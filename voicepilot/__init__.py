@@ -9,5 +9,5 @@ import os as _os
 # which does no heavy arithmetic with it, never uses.
 _os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 APP_NAME = "Freefall"

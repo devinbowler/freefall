@@ -17,3 +17,6 @@ data/
 build/
 dist/
 release/
+
+# Made by the benchmark (tests\live_task.py) each time it runs
+tests/pages/marmalade benchmark.png

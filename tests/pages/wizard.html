@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VP bench wizard</title>
+<!-- A made-up set-up wizard for tests\live_task.py, with the two things that trip a
+     look-then-click assistant: a banner that never stops moving (so "wait until the
+     screen is still" never ends early), and a notice that slides in a moment after a
+     step appears and pushes everything down (so a click aimed from the last screenshot
+     lands on something else). Presses that hit the wrong thing are counted. The state is
+     mirrored in the window title, where the test reads it. -->
+<style>
+  body { margin: 0; font: 16px/1.45 "Segoe UI", sans-serif; background: #f4f5f8; color: #1c1f24; }
+  #ad { height: 150px; overflow: hidden; background: #18324f; position: relative; }
+  #ad div { position: absolute; top: 20px; width: 220px; height: 110px; border-radius: 14px;
+            background: linear-gradient(90deg, #f2a33a, #e4572e); color: #fff; font-size: 26px;
+            display: grid; place-items: center; animation: slide 2.4s linear infinite; }
+  #ad div:nth-child(2) { animation-delay: -.8s; background: #2fa36b; }
+  #ad div:nth-child(3) { animation-delay: -1.6s; background: #7b5cd6; }
+  @keyframes slide { from { left: -230px; } to { left: 100%; } }
+  #notice { height: 0; overflow: hidden; background: #fff3cd; transition: height .25s; }
+  #notice.on { height: 96px; }
+  #notice button { margin: 28px 24px; }
+  main { max-width: 720px; margin: 26px auto; background: #fff; border: 1px solid #dfe3e8;
+         border-radius: 12px; padding: 22px 30px; }
+  .choices { display: grid; gap: 10px; margin: 16px 0 22px; }
+  .choices button { text-align: left; }
+  button { font: inherit; padding: 12px 20px; border: 1px solid #c6ccd4; border-radius: 9px;
+           background: #fff; cursor: pointer; }
+  button[aria-pressed=true] { border-color: #2563eb; background: #e6eefe; }
+  .row { display: flex; gap: 12px; }
+</style>
+</head>
+<body>
+<div id="ad"><div>Sale</div><div>New</div><div>Offers</div></div>
+<div id="notice"><button id="later">Dismiss notice</button></div>
+<main id="main"></main>
+<script>
+const steps = [
+  ["Choose a plan", ["Weekly", "Monthly", "Yearly"]],
+  ["Choose a colour", ["Red", "Blue", "Green", "Black"]],
+  ["Choose a size", ["Small", "Medium", "Large"]],
+];
+const state = {step: 0, picked: ["", "", ""], stray: 0, restarts: 0, done: 0};
+const main = document.getElementById("main"), notice = document.getElementById("notice");
+
+function show() {
+  document.title = `VP bench wizard | step=${state.step + 1} | picked=${state.picked.join(",")}` +
+    ` | stray=${state.stray} | restarts=${state.restarts} | done=${state.done} | end`;
+}
+function draw() {
+  notice.classList.remove("on");
+  if (state.done) { main.innerHTML = "<h1>All set</h1><p>Your set-up is saved.</p>"; show(); return; }
+  const [title, choices] = steps[state.step];
+  main.innerHTML = `<p>Step ${state.step + 1} of 3</p><h1>${title}</h1><div class="choices">` +
+    choices.map(c => `<button aria-pressed="${state.picked[state.step] === c}">${c}</button>`).join("") +
+    `</div><div class="row"><button id="restart">Start over</button><button id="next">` +
+    `${state.step === 2 ? "Finish" : "Next"}</button></div>`;
+  main.querySelectorAll(".choices button").forEach(b => b.onclick = () => {
+    state.picked[state.step] = b.textContent;
+    main.querySelectorAll(".choices button").forEach(o => o.setAttribute("aria-pressed", o === b));
+    show();
+  });
+  document.getElementById("next").onclick = () => {
+    if (!state.picked[state.step]) { state.stray++; show(); return; }
+    if (state.step === 2) state.done = 1; else state.step++;
+    main.innerHTML = "<p>One moment...</p>";
+    setTimeout(draw, 250);
+    show();
+  };
+  document.getElementById("restart").onclick = () => {
+    state.restarts++; state.step = 0; state.picked = ["", "", ""]; draw();
+  };
+  if (state.step > 0) setTimeout(() => { if (!state.done) notice.classList.add("on"); }, 900);
+  show();
+}
+document.getElementById("later").onclick = () => { state.stray++; notice.classList.remove("on"); show(); };
+document.addEventListener("click", e => {
+  if (!e.target.closest("button")) { state.stray++; show(); }
+});
+draw();
+</script>
+</body>
+</html>
