@@ -24,11 +24,11 @@ import threading
 import time
 from typing import Callable
 
-from . import account, router
+from . import account, router, wake
 from .agent import AgentError, build_prompt, request_text
 from .computer import Computer, Stopped
 from .config import DATA_DIR, Settings
-from .tools import CUSTOM_TOOLS, TOOLSET, Executor
+from .tools import CUSTOM_TOOLS, HAND_OVER_TOOL, TOOLSET, Executor
 
 log = logging.getLogger("voicepilot.plan")
 
@@ -37,6 +37,10 @@ SERVER = "pc"
 MODEL_ALIASES = {"claude-opus-5-5": "opus", "claude-sonnet-5-5": "sonnet",
                  "claude-haiku-5-5": "haiku", "claude-fable-5-2": "fable"}
 PLAN_MAX_EDGE = 1280             # longest screenshot edge sent on this connection
+# Every step re-reads the whole session, so one that holds more screenshots than this
+# is replaced (with a recap) once its request is finished.
+KEEP_SESSION_PICTURES = 8
+SWAP_AFTER_SECONDS = 2.5         # ... this long after, so words still being said join it
 STOP_GRACE_SECONDS = 8.0         # how long a stopped turn gets to wind down
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
@@ -49,7 +53,7 @@ Each step is an object with an `action` and that action's fields:
 - mouse_move: `coordinate`.
 - left_click_drag: `start_coordinate` and `coordinate`.
 - left_mouse_down, left_mouse_up: press or release the left button where the pointer is.
-- scroll: `coordinate`, `scroll_direction` (up, down, left or right) and `scroll_amount` (wheel notches).
+- scroll: `coordinate`, `scroll_direction` (up, down, left or right) and `scroll_amount` (wheel notches; about 10 is a screenful). Scroll to read; to reach a control by name use click_named instead.
 - type: `text` to type into whatever has the keyboard focus.
 - key: `text` is a key or combination such as "Return", "Escape", "ctrl+s" or "alt+Tab"; several separated by spaces are pressed one after another; optional `repeat`.
 - hold_key: `text` and `duration` in seconds.
@@ -94,16 +98,30 @@ TOOL_SPECS: list[tuple[str, str, dict]] = [
     *[(tool["name"], tool["description"], tool["input_schema"]) for tool in CUSTOM_TOOLS],
 ]
 ALLOWED_TOOLS = [f"mcp__{SERVER}__{name}" for name, _description, _schema in TOOL_SPECS]
+# Given to the quick model only, when careful work may go to the more capable one.
+HAND_OVER_SPEC = (HAND_OVER_TOOL["name"], HAND_OVER_TOOL["description"],
+                  HAND_OVER_TOOL["input_schema"])
 
-PLAN_PROMPT = build_prompt(
-    "Be quick. The user is waiting and watching. Take the most direct route through what is "
-    "on screen. The computer tool "
-    "takes a list of actions and carries them out in order: put every step that does not "
-    "depend on seeing the result of an earlier one into a single call (for example: click a "
-    "field, type into it, press Return). One call with several actions beats several calls.",
+
+def tool_specs(hand_over: bool) -> list[tuple[str, str, dict]]:
+    return [*TOOL_SPECS, HAND_OVER_SPEC] if hand_over else list(TOOL_SPECS)
+
+
+_PLAN_LIST = ("The computer tool "
+              "takes a list of actions and carries them out in order: put every step that does not "
+              "depend on seeing the result of an earlier one into a single call (for example: click a "
+              "field, type into it, press Return). One call with several actions beats several calls.")
+_PLAN_SPEED = ("Be quick. The user is waiting and watching. Take the most direct route through "
+               "what is on screen. " + _PLAN_LIST)
+_PLAN_SCREEN = (
     "Coordinates are pixels in the most recent screenshot. Every call that changes the screen "
     "returns a fresh screenshot taken after it, so do not add a screenshot action to the end "
     "of a list, and do not add waits: the app waits for the screen to settle itself.")
+PLAN_PROMPT = build_prompt(_PLAN_SPEED, _PLAN_SCREEN)
+PLAN_PLAIN_PROMPT = build_prompt(_PLAN_SPEED, _PLAN_SCREEN, "plain")
+PLAN_DEEP_PROMPT = build_prompt(
+    "Move briskly through navigation: take the most direct route through what is on screen. "
+    + _PLAN_LIST, _PLAN_SCREEN, "deep")
 
 
 @dataclasses.dataclass
@@ -178,7 +196,12 @@ class PlanAgent:
         self._signature: tuple | None = None
         self.engine = router.best("plan")       # the measured fastest (see router.py)
         self._model = self.engine.model
+        self._deep_at: float | None = None # when a careful request last finished
+        self._deep_last: router.Engine | None = None
+        self._deep_own = False             # is this request careful work in its own right?
         self._used = False                 # has the current session seen a request?
+        self._pictures = 0                 # screenshots the current session has been sent
+        self.heard_as = ""                 # set by the app: how the microphone came by it
         self._fresh = False                # replace the session before the next request
         self._busy = False
         self._closed = False
@@ -219,6 +242,8 @@ class PlanAgent:
         self._exchanges = []
         self._recap = ""
         self._interrupted = False
+        self._deep_at = None
+        self._set_engine(router.best("plan"))
         self.computer.follow_active_window()
         self._fresh = True
         self.prewarm()
@@ -258,7 +283,16 @@ class PlanAgent:
         self._interrupt_sent = False
         self._busy = True
         try:
-            signature = (MODEL_ALIASES.get(self._model, self._model), self.engine.effort)
+            since = None if self._deep_at is None else time.monotonic() - self._deep_at
+            picked = router.pick("plan", text, settings.deep_work, since, self._deep_last)
+            self._deep_own = bool(settings.deep_work) and router.needs_depth(text)
+            self.executor.keep_here = router.stays_quick(text)
+            if picked.deep or not continuing:   # the rest of a sentence stays where it began
+                if picked != self.engine:
+                    log.info("%s: %s at %s effort", "careful work" if picked.deep
+                             else "an everyday request", picked.model, picked.effort)
+                self._set_engine(picked)
+            signature = self._signature_now()
             if self._used and not self._fresh and (
                     signature != self._signature
                     or (not continuing and time.monotonic() - self._last_activity
@@ -267,6 +301,12 @@ class PlanAgent:
             self.on_status("Thinking")
             blocks = self._request_blocks(text, typed, partial)
             reply, result, error = self._wait(self._submit(self._turn(blocks)), stop_event)
+            if self._handed_over():
+                # The quick model passed it on: the same request, to the careful one.
+                self._outcome(reply, result, error)
+                self.on_status("Thinking carefully")
+                blocks = self._request_blocks(text, typed, False)
+                reply, result, error = self._wait(self._submit(self._turn(blocks)), stop_event)
             answer = self._outcome(reply, result, error)
         except Stopped:
             self._interrupted = True
@@ -277,29 +317,70 @@ class PlanAgent:
             raise
         else:
             self.commands += 1
-            self._remember(text, answer)
+            if not wake.not_for_me(answer):       # background talk is not history
+                self._remember(text, answer)
             return answer
         finally:
             self._busy = False
             comp.release_all()
             self._last_activity = stamp = time.monotonic()
+            if self.engine.deep and self._deep_own:     # (see Agent.run)
+                self._deep_at = stamp
+                self._deep_last = self.engine
             self._watch_idle(stamp)
+
+    # -- which engine --------------------------------------------------------------
+
+    def _set_engine(self, engine: router.Engine) -> None:
+        self.engine = engine
+        self._model = engine.model
+
+    def _signature_now(self) -> tuple:
+        """What a session is made for: model, effort, whether it is the careful engine,
+        and whether it may hand work over to one."""
+        deep = self.engine.deep
+        return (MODEL_ALIASES.get(self._model, self._model), self.engine.effort, deep,
+                bool(self.settings.deep_work) and not deep)
+
+    def _handed_over(self) -> bool:
+        """Did the quick model just pass this request on? If so the careful engine is
+        now set, and the session is to be replaced."""
+        asked = self.executor.take_handover()
+        if asked is None or self.engine.deep or not self.settings.deep_work:
+            return False
+        log.info("handed over (%s): %s", asked, router.deep("plan").model)
+        self._deep_own = True
+        self._set_engine(router.deep("plan"))
+        self._retire_session()
+        note = ("- The quicker model started on the request above and passed it to you: "
+                "carry on from what the screen shows.")
+        self._recap = f"{self._recap}\n{note}" if self._recap else note
+        return True
 
     # -- one request ---------------------------------------------------------------
 
+    def _heard(self, typed: bool) -> str:
+        if typed:
+            return ""
+        return self.heard_as or ("name" if self.settings.listen_mode == "always" else "")
+
     def _request_blocks(self, text: str, typed: bool, partial: bool = False) -> list[dict]:
-        body = request_text(text, typed, self._interrupted, self._recap, partial)
+        body = request_text(text, typed, self._interrupted, self._recap, partial,
+                            heard=self._heard(typed),
+                            yours="" if self.engine.deep else self.executor.keep_here)
         self._interrupted = False
         self._recap = ""
         if not self.settings.attach_screenshot:
             return [_text(body)]
         try:
-            return self.executor.screen_blocks(body + "\n")
+            blocks = self.executor.screen_blocks(body + "\n")
         except Stopped:
             raise
         except Exception as err:
             log.warning("could not take the opening screenshot: %s", err)
             return [_text(body)]
+        self._pictures += 1
+        return blocks
 
     def _wait(self, future: concurrent.futures.Future, stop_event: threading.Event):
         """Wait for the turn, stopping it if the user says so."""
@@ -468,11 +549,12 @@ class PlanAgent:
         if stopped is not None:
             self._tool_stop = stopped
         blocks, failed = to_mcp(calls, results, numbered=len(calls) > 1)
+        self._pictures += sum(1 for block in blocks if block.get("type") == "image")
         if stopped is None:
             self.on_status("Thinking")
         return {"content": blocks, "is_error": failed}
 
-    def _sdk_tools(self) -> list:
+    def _sdk_tools(self, hand_over: bool = False) -> list:
         from claude_agent_sdk import tool
 
         def handler(name: str):
@@ -482,7 +564,7 @@ class PlanAgent:
             return handle
 
         return [tool(name, description, schema)(handler(name))
-                for name, description, schema in TOOL_SPECS]
+                for name, description, schema in tool_specs(hand_over)]
 
     # -- the Claude Code session ---------------------------------------------------
 
@@ -516,8 +598,7 @@ class PlanAgent:
     async def _prepare(self):
         """The session to use for the next request, starting one if need be."""
         async with self._conn_lock:
-            model = MODEL_ALIASES.get(self._model, self._model)
-            signature = (model, self.engine.effort)
+            signature = self._signature_now()
             if self._client is not None and not self._fresh and signature == self._signature:
                 return self._client
             await self._drop()
@@ -527,7 +608,7 @@ class PlanAgent:
             self._signature = signature
             self._used = False
             log.info("Claude Code session ready in %.1fs (model %s, effort %s)",
-                     time.perf_counter() - started, *signature)
+                     time.perf_counter() - started, *signature[:2])
             return self._client
 
     async def _open(self, signature: tuple):
@@ -545,14 +626,16 @@ class PlanAgent:
         cli = account.cli_path()
         options = ClaudeAgentOptions(
             cli_path=str(cli) if cli else None,
-            system_prompt=PLAN_PROMPT,
+            system_prompt=(PLAN_DEEP_PROMPT if signature[2]
+                           else PLAN_PROMPT if signature[3] else PLAN_PLAIN_PROMPT),
             model=signature[0],
             effort=signature[1],
             tools=[],                                   # none of Claude Code's own tools
             mcp_servers={SERVER: create_sdk_mcp_server(SERVER, "1.0.0",
-                                                       tools=self._sdk_tools())},
+                                                       tools=self._sdk_tools(signature[3]))},
             strict_mcp_config=True,                     # and none of the user's connectors
-            allowed_tools=list(ALLOWED_TOOLS),
+            allowed_tools=[f"mcp__{SERVER}__{name}"
+                           for name, _description, _schema in tool_specs(signature[3])],
             permission_mode="dontAsk",                  # anything not listed is refused
             setting_sources=[],
             max_turns=self.settings.max_steps,
@@ -585,6 +668,7 @@ class PlanAgent:
         self._signature = None
         if client is None:
             return
+        self._pictures = 0          # the next session starts with none
         self._cost_done += self._cost_session
         self._cost_session = 0.0
         try:
@@ -606,20 +690,28 @@ class PlanAgent:
         self._fresh = True
 
     def _watch_idle(self, stamp: float) -> None:
-        """After a quiet spell, swap in a fresh session ready for the next request."""
+        """After a quiet spell - or straight after a request that left the session
+        large - swap in a fresh session, so it is ready and waiting for the next one."""
         loop = self._loop
         if loop is None or self._closed:
             return
+        large = self._pictures > KEEP_SESSION_PICTURES
 
         def due() -> None:
             if (stamp == self._last_activity and not self._busy and self._used
                     and not self._closed):
-                log.info("replacing the idle Claude Code session")
+                log.info("replacing the %s Claude Code session (%d screenshots)",
+                         "large" if large else "idle", self._pictures)
+                if not large:
+                    # After a quiet spell the next request is most likely an everyday
+                    # one: have the quick engine's session ready for it.
+                    self._set_engine(router.best("plan"))
                 self._retire_session()
                 asyncio.ensure_future(self._prepare()).add_done_callback(
                     lambda task: task.cancelled() or task.exception())
 
-        loop.call_soon_threadsafe(loop.call_later, self.settings.session_idle_seconds, due)
+        delay = SWAP_AFTER_SECONDS if large else self.settings.session_idle_seconds
+        loop.call_soon_threadsafe(loop.call_later, delay, due)
 
 
 def make_agent(settings: Settings, computer: Computer, confirm: Callable[[str, str], bool],

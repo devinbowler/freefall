@@ -1,9 +1,15 @@
-"""Microphone capture for push-to-talk.
+"""Microphone capture, for push-to-talk and for always listening.
 
 Opening an input device takes roughly 0.4 s on Windows, long enough to clip the
 first word. So after each use the stream stays open for a while ("warm"), filling
 only a short rolling buffer that is prepended to the next recording. When the
 warm period lapses the stream closes and Windows stops showing the mic in use.
+
+Always listening (see wake.py) keeps the stream open for good, with a longer rolling
+buffer: the last few seconds can be read to look for the assistant's name, and a
+recording can begin with audio from before it was started (what was said right after
+the name, while it was still being recognised). The buffer lives in memory only and
+is overwritten as it goes.
 """
 from __future__ import annotations
 
@@ -19,7 +25,10 @@ import sounddevice as sd
 log = logging.getLogger("voicepilot.audio")
 
 TARGET_RATE = 16000
-PREROLL_SECONDS = 0.35
+# Kept from just before the key was pressed, so the first word is never clipped
+# (people start speaking as they press, or a moment before).
+PREROLL_SECONDS = 0.5
+AMBIENT_SECONDS = 20.0       # rolling buffer kept while always listening
 TAIL_SECONDS = 0.15
 MAX_SECONDS = 120.0
 
@@ -69,6 +78,13 @@ class Recorder:
         self.on_ready = on_ready
         self.on_level = on_level
         self.on_error = on_error
+        # Always listening: called with the loudest level since the last call, about
+        # 16 times a second, whenever no utterance is being recorded.
+        self.on_ambient: Callable[[float], None] | None = None
+        self._always = False
+        self._keep_seconds = PREROLL_SECONDS
+        self._ambient_peak = 0.0
+        self._last_ambient = 0.0
         self._lock = threading.RLock()
         self._stream: sd.InputStream | None = None
         self._rate = TARGET_RATE
@@ -88,6 +104,7 @@ class Recorder:
     def _callback(self, indata, frames, time_info, status) -> None:
         block = indata[:, 0].copy()
         fire_ready = False
+        ambient: float | None = None
         with self._lock:
             if self._recording:
                 if self._frames < MAX_SECONDS * self._rate:
@@ -99,12 +116,21 @@ class Recorder:
             else:
                 self._preroll.append(block)
                 self._preroll_frames += len(block)
-                limit = int(PREROLL_SECONDS * self._rate)
+                limit = int(self._keep_seconds * self._rate)
                 while self._preroll and self._preroll_frames - len(self._preroll[0]) >= limit:
                     self._preroll_frames -= len(self._preroll.popleft())
+                if self.on_ambient is not None and len(block):
+                    level = float(np.sqrt(np.mean(block * block)))
+                    self._ambient_peak = max(self._ambient_peak, level)
+                    now = time.monotonic()
+                    if now - self._last_ambient > 0.06:
+                        self._last_ambient = now
+                        ambient, self._ambient_peak = self._ambient_peak, 0.0
             recording = self._recording
         if fire_ready and self.on_ready:
             self.on_ready()
+        if ambient is not None and self.on_ambient:
+            self.on_ambient(ambient)
         if recording and self.on_level:
             now = time.monotonic()
             if now - self._last_level > 0.06:
@@ -146,7 +172,7 @@ class Recorder:
             if self._close_timer:
                 self._close_timer.cancel()
                 self._close_timer = None
-            if self.warm_seconds < 0:
+            if self.warm_seconds < 0 or self._always:
                 return
             if self.warm_seconds == 0:
                 delay = 0.01
@@ -169,8 +195,58 @@ class Recorder:
     def recording(self) -> bool:
         return self._recording
 
-    def start(self) -> None:
-        """Begin an utterance. Returns at once; ``on_ready`` fires when audio is flowing."""
+    def set_always(self, on: bool) -> None:
+        """Always listening on or off. On: the microphone opens now and stays open,
+        keeping the last AMBIENT_SECONDS in memory. Off: back to opening on demand
+        (the stream closes after the usual warm period, or at once with close())."""
+        with self._lock:
+            self._always = on
+            self._keep_seconds = AMBIENT_SECONDS if on else PREROLL_SECONDS
+            self._ambient_peak = 0.0
+            opened = self._stream is not None
+            if on and self._close_timer:
+                self._close_timer.cancel()
+                self._close_timer = None
+        if on and not opened:
+            def opener() -> None:
+                try:
+                    self._open()
+                except MicError as err:
+                    log.error("%s", err)
+                    if self.on_error:
+                        self.on_error(str(err))
+                    return
+                with self._lock:
+                    still_wanted = self._always or self._recording
+                if not still_wanted:
+                    self._schedule_close()
+
+            threading.Thread(target=opener, name="mic-open", daemon=True).start()
+        elif not on:
+            with self._lock:
+                recording = self._recording
+            if not recording:
+                self._schedule_close()
+
+    @property
+    def always(self) -> bool:
+        return self._always
+
+    def ambient(self, seconds: float) -> tuple[np.ndarray, int]:
+        """The last ``seconds`` heard while no utterance was being recorded."""
+        with self._lock:
+            chunks = [] if self._recording else list(self._preroll)
+            rate = self._rate
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), rate
+        samples = np.concatenate(chunks)
+        return samples[-max(int(seconds * rate), 1):], rate
+
+    def start(self, keep: float | None = None) -> None:
+        """Begin an utterance. Returns at once; ``on_ready`` fires when audio is flowing.
+
+        The utterance begins with what the rolling buffer holds: the usual fraction of
+        a second, or, while always listening, the last ``keep`` seconds of it."""
         with self._lock:
             if self._close_timer:
                 self._close_timer.cancel()
@@ -179,6 +255,14 @@ class Recorder:
             generation = self._generation
             self._chunks = list(self._preroll)
             self._frames = self._preroll_frames
+            if keep is not None:
+                wanted = max(int(keep * self._rate), 0)
+                while self._chunks and self._frames - len(self._chunks[0]) >= wanted:
+                    self._frames -= len(self._chunks.pop(0))
+                if self._chunks and self._frames > wanted:
+                    cut = self._frames - wanted
+                    self._chunks[0] = self._chunks[0][cut:]
+                    self._frames = wanted
             self._preroll.clear()
             self._preroll_frames = 0
             self._ready_sent = False
@@ -215,9 +299,11 @@ class Recorder:
             return np.zeros(0, dtype=np.float32), rate
         return np.concatenate(chunks), rate
 
-    def stop(self) -> tuple[np.ndarray, int]:
-        """End the utterance and return (samples, sample_rate)."""
-        time.sleep(TAIL_SECONDS)   # catch the tail of the last word
+    def stop(self, tail: bool = True) -> tuple[np.ndarray, int]:
+        """End the utterance and return (samples, sample_rate). ``tail``: wait a moment
+        first for the end of the last word (not needed when quiet is what ended it)."""
+        if tail:
+            time.sleep(TAIL_SECONDS)
         with self._lock:
             self._recording = False
             chunks, self._chunks = self._chunks, []

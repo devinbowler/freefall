@@ -30,9 +30,11 @@ VERB_WITHIN = 6              # the action word must come this early in the reque
 SETTLE_AGE = 0.8             # words read the same twice and this old are not read again
 WINDOW_MAX = 5.0             # never read more than about this many seconds of speech
 
-# Openings that carry no instruction ("okay so can you ...").
+# Openings that carry no instruction ("okay so can you ..."), the assistant's own
+# name among them ("Freefall, open Chrome"; spelled the ways the speech model hears it).
 _FILLER = re.compile(
-    r"^(ok(ay)?|so|um+|uh+|er+|mm+|mm-hmm|hmm+|hey|hi|yo|yeah|yep|yes|alright|all right|"
+    r"^((free|tree)[\s-]*(fall|ball)|pre[\s-]*fall|refall|"
+    r"ok(ay)?|so|um+|uh+|er+|mm+|mm-hmm|hmm+|hey|hi|yo|yeah|yep|yes|alright|all right|"
     r"right|well|please|now|first|then|and|also|actually|"
     r"can (you|we|i)|could (you|we)|would (you|we)|will (you|we)|should we|"
     r"i want (you )?to|i need (you )?to|i'd like (you )?to|we want to|we need to|"
@@ -142,6 +144,28 @@ def adds_to(full: str, told: str) -> bool:
     return True
 
 
+# Words a finished request does not end on: said just before a pause, they mean the
+# speaker is still finding the rest ("...and could you draw like", "go to the").
+_HANGING = frozenset("""
+a an the and or but so then to of for with in on at by from into onto about like as than
+that which who because if when while is are was were be can could would should will do does
+did my your our their his her its this these those some any please also just maybe um uh er
+hmm well i you we it they he she not no called named say says said
+""".split())
+
+
+def left_hanging(text: str) -> bool:
+    """Do these words stop in the middle of a thought? (The speech model writes a full
+    stop when a sentence sounds finished, and leaves one off when it does not.)"""
+    text = text.strip()
+    if not text or text[-1] in ".?!":
+        return False
+    if text[-1] in ",;:-" or text.endswith("…"):
+        return True
+    words = re.findall(r"[a-z']+", text.lower())
+    return bool(words) and words[-1] in _HANGING
+
+
 def update_text(full: str, finished: bool) -> str:
     """How newer words reach the model, inside a tool result."""
     said = " ".join(full.replace("<", "(").replace(">", ")").split())
@@ -202,8 +226,9 @@ class Ears(threading.Thread):
 
     def __init__(self, transcriber: Callable[[], object | None],
                  on_partial: Callable[[int, str], None],
-                 on_final: Callable[[int, str], None]) -> None:
+                 on_final: Callable[[int, str], None], quiet: bool = False) -> None:
         super().__init__(name="ears", daemon=True)
+        self._quiet = quiet                 # leave no trace of these reads in the log
         self._transcriber = transcriber
         self._on_partial = on_partial
         self._on_final = on_final
@@ -237,7 +262,9 @@ class Ears(threading.Thread):
                 part = samples[int(start * rate):] if start > 0 else samples
                 if transcriber is not None and part.size:
                     try:
-                        if hasattr(transcriber, "transcribe_timed"):
+                        if self._quiet and hasattr(transcriber, "transcribe_quietly"):
+                            text, tokens, times = transcriber.transcribe_quietly(part, rate)
+                        elif hasattr(transcriber, "transcribe_timed"):
                             text, tokens, times = transcriber.transcribe_timed(part, rate)
                         else:
                             text, tokens, times = transcriber.transcribe(part, rate), [], []

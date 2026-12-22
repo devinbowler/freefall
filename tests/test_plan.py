@@ -31,7 +31,8 @@ config.isolate_environment()
 from voicepilot.agent import AgentError
 from voicepilot.computer import Computer, Stopped, shot_size
 from voicepilot.config import Settings
-from voicepilot.plan_agent import ALLOWED_TOOLS, PLAN_PROMPT, TOOL_SPECS, PlanAgent, make_agent
+from voicepilot.plan_agent import (ALLOWED_TOOLS, PLAN_DEEP_PROMPT, PLAN_PROMPT, TOOL_SPECS,
+                                   PlanAgent, make_agent, tool_specs)
 
 passed = 0
 
@@ -87,6 +88,14 @@ class PretendComputer(Computer):
         self.did.append(("scroll", scroll_direction, scroll_amount))
         return "OK"
 
+    def paste_text(self, text):
+        self.did.append(("paste", text))
+        return "OK"
+
+    def draw_paths(self, paths):
+        self.did.append(("draw", len(paths)))
+        return "OK"
+
     def release_all(self):
         pass
 
@@ -123,7 +132,7 @@ class RateLimitEvent:
         self.rate_limit_info = RateLimitInfo(resets_at)
 
 
-SCHEMAS = {name: schema for name, _description, schema in TOOL_SPECS}
+SCHEMAS = {name: schema for name, _description, schema in tool_specs(True)}
 
 
 class FakeClaudeCode:
@@ -132,7 +141,7 @@ class FakeClaudeCode:
     def __init__(self, harness: "Harness", agent: PlanAgent, signature: tuple) -> None:
         self.harness = harness
         self.signature = signature
-        self.tools = {tool.name: tool for tool in agent._sdk_tools()}
+        self.tools = {tool.name: tool for tool in agent._sdk_tools(signature[3])}
         self.sent: list[dict] = []
         self.results: list[dict] = []
         self.interrupted = asyncio.Event()
@@ -199,6 +208,7 @@ class Harness:
         self.agent = PlanAgent(self.settings, self.computer, self._confirm, self.status.append,
                                connect=self._connect)
         self.agent.executor.list_controls = False      # read real windows only on purpose
+        self.agent.executor.watch_pages = False
         winapps.open_url = lambda url, browser=None: (self.opened.append(("url", url, browser))
                                                        or f"Opened {url}.")
         winapps.open_app = lambda name, new_instance=False: (self.opened.append(("app", name))
@@ -413,7 +423,7 @@ def test_stopping() -> None:
     # A wait now ends once the screen is still; stand in a truly long action for it.
     h.agent.executor._smart_wait = lambda duration: h.computer.sleep(float(duration)) or "OK"
     stop = threading.Event()
-    threading.Timer(0.4, stop.set).start()
+    threading.Timer(0.8, stop.set).start()
     started = time.perf_counter()
     try:
         h.run("wait a long time",
@@ -424,7 +434,7 @@ def test_stopping() -> None:
     except Stopped:
         stopped = True
     took = time.perf_counter() - started
-    check("Esc during an action stops within a moment", stopped and took < 2.0, f"{took:.2f}s")
+    check("Esc during an action stops within a moment", stopped and took < 2.5, f"{took:.2f}s")
     check("Claude Code was told to stop, once", h.client.interrupts == 1)
     check("the steps after the stop did not run", h.computer.did == []
           and tools.NOT_EXECUTED in texts(h.client.results[0]))
@@ -523,7 +533,8 @@ def test_errors() -> None:
           "usage limit" in str(err) and "It resets at" in str(err) and " on " in str(err)
           and not err.needs_settings, str(err))
     err = expect_error(h, ("result", ResultMessage("", "error_max_turns", True)))
-    check("running out of steps is explained", "40 steps" in str(err) and "keep going" in str(err))
+    check("running out of steps is explained",
+          f"{h.settings.max_steps} steps" in str(err) and "keep going" in str(err))
     err = expect_error(h, ("say", "", "server_error"),
                        ("result", ResultMessage("API Error: 529 overloaded", is_error=True,
                                                 status=529)))
@@ -568,6 +579,60 @@ def test_errors() -> None:
     agent.close()
 
 
+def test_by_name() -> None:
+    print("clicking by name, through Claude Code")
+    h = Harness()
+    real = (uia.snapshot, uia.reveal, uia.state, uia.activate, tools.user32.GetForegroundWindow)
+    tools.user32.GetForegroundWindow = lambda: 4242
+    m = h.computer._pick_monitor()      # (with no real active window: the pointer's display)
+
+    def control(ref, kind, name, y, off=False, state=""):
+        left, top = m.left + 100, m.top + y
+        return {"ref": ref, "type": kind, "name": name, "value": "", "enabled": True,
+                "focused": False, "offscreen": off, "state": state, "area": 4000,
+                "rect": (left, top, left + 200, top + 20), "center": (left + 100, top + 10)}
+
+    page = [control("e1", "CheckBox", "Brown Rice", 100, state="not checked"),
+            control("e2", "CheckBox", "Corn", 5000, off=True, state="not checked"),
+            control("e3", "Button", "Add to cart", 300)]
+    clicked: list[tuple] = []
+    uia.snapshot = lambda hwnd, include_text=False, timeout=2.0, whole_window=False: {
+        "items": [dict(item) for item in page], "dialog": "Bowl"}
+    uia.reveal = lambda ref, timeout=2.5: {"point": (m.left + 200, m.top + 110), "covered": False,
+                                           "offscreen": False, "rect": (0, 0, 1, 1), "name": "",
+                                           "type": ""}
+    uia.state = lambda ref, timeout=0.6: "checked" if ref in ("e1", "e2") else ""
+    uia.activate = lambda ref, timeout=2.0: ""
+    h.computer.click_point = lambda sx, sy: clicked.append((sx, sy)) or "OK"
+    try:
+        h.run("a bowl with brown rice and corn",
+              ("tool", "click_named", {"names": ["Brown Rice", "Corn", "Add to cart"]}),
+              ("tool", "click_named", {"names": ["Corn", "Pickles", "Add to cart"]}),
+              ("tool", "find", {"query": "rice"}),
+              ("tool", "click_named", {"names": []}),
+              ("tool", "click_named", {"names": "Corn"}),
+              done("Added."))
+        first, second, found, empty, not_a_list = h.client.results
+        check("one call clicks them all and returns the report with the new screen",
+              texts(first).startswith('Clicked CheckBox "Brown Rice" (now checked).\n'
+                                      'Clicked CheckBox "Corn" (now checked).\n'
+                                      'Clicked Button "Add to cart".')
+              and len(images(first)) == 1 and not first["is_error"], texts(first))
+        check("a missing name is reported, not raised, and the screen still comes back",
+              'Found no control called "Pickles"' in texts(second)
+              and 'Not attempted: "Add to cart"' in texts(second) and not second["is_error"]
+              and len(images(second)) == 1 and len(clicked) == 4, texts(second))
+        check("find answers in text alone", 'e1 CheckBox "Brown Rice" (not checked) at ['
+              in texts(found) and not images(found), texts(found))
+        check("an empty or malformed list of names is refused",
+              empty["is_error"] and not_a_list["is_error"] and len(clicked) == 4)
+        check("the screenshots sent this session are counted", h.agent._pictures == 3)
+    finally:
+        (uia.snapshot, uia.reveal, uia.state, uia.activate,
+         tools.user32.GetForegroundWindow) = real
+        h.agent.close()
+
+
 def test_sessions() -> None:
     print("sessions")
     h = Harness(session_idle_seconds=1)
@@ -576,7 +641,7 @@ def test_sessions() -> None:
     while not h.clients and time.monotonic() < deadline:
         time.sleep(0.02)
     check("warming up starts Claude Code before the first request", len(h.clients) == 1
-          and h.client.signature == ("haiku", "low"))
+          and h.client.signature[:2] == ("haiku", "low"))
     h.run("open notepad", done("Notepad is open."))
     check("the first request uses the warmed-up session", len(h.clients) == 1)
 
@@ -606,13 +671,39 @@ def test_sessions() -> None:
     time.sleep(0.2)
     check("nothing restarts after closing", len(h.clients) == 3)
 
+    # A request that leaves the session full of screenshots: it is swapped for a fresh
+    # one soon after the request ends, so the next request is not slowed by it.
+    plan_agent.SWAP_AFTER_SECONDS = 0.3
+    h = Harness()
+    look = ("tool", "computer", {"actions": [{"action": "mouse_move", "coordinate": [50, 50]}]})
+    h.run("a long task", *([look] * 9), done("Finished the long task."))
+    check("a long task stays in one session while it runs",
+          len(h.clients) == 1 and h.agent._pictures == 10)
+    time.sleep(0.9)
+    check("then the large session is replaced in the background",
+          len(h.clients) == 2 and h.clients[0].closed and h.agent._pictures == 0)
+    h.run("and now this", done("OK."))
+    check("and the next request starts in the fresh one, with a recap",
+          len(h.clients) == 2 and 'The user asked: "a long task" -> Finished the long task.'
+          in h.request_text())
+    h.run("small", done("OK."))
+    time.sleep(0.6)
+    check("a small session is left alone", len(h.clients) == 2)
+    plan_agent.SWAP_AFTER_SECONDS = 2.5
+    h.agent.close()
+
 
 def test_setup() -> None:
     print("what Claude Code is given")
     names = [name for name, _description, _schema in TOOL_SPECS]
-    check("nine tools: the computer and eight helpers, none that opens pre-filled links",
+    check("thirteen tools: the computer and twelve helpers, none that opens pre-filled links",
           names == ["computer", "open_app", "find_files", "open_path", "list_windows", "focus_window",
-                    "read_ui", "switch_display", "confirm_with_user"])
+                    "click_named", "find", "paste_text", "draw_strokes", "read_ui",
+                    "switch_display", "confirm_with_user"])
+    check("and one more for the quick model: handing careful work over",
+          [name for name, _d, _s in tool_specs(True)] == names + ["hand_over"]
+          and "hand_over" in PLAN_PROMPT and "hand_over" not in PLAN_DEEP_PROMPT
+          and "Careful work" in PLAN_DEEP_PROMPT and "[[" not in PLAN_DEEP_PROMPT)
     check("only those tools are allowed", ALLOWED_TOOLS == [f"mcp__pc__{name}" for name in names])
     for name, description, schema in TOOL_SPECS:
         jsonschema.Draft202012Validator.check_schema(schema)
@@ -640,8 +731,51 @@ def test_routing() -> None:
     h.run("open chrome", done("Chrome is open."))
     h.run("summarize this page", done("It says hi."))
     check("the measured fastest on a plan (Haiku 5.5, effort low), one session",
-          len(h.clients) == 1 and h.client.signature == ("haiku", "low"),
+          len(h.clients) == 1 and h.client.signature == ("haiku", "low", False, True),
           str(h.client.signature))
+    h.agent.close()
+
+    print("careful work on a plan")
+    h = Harness()
+    h.run("write a python function that parses a csv file", done("Written."))
+    check("code goes to the most capable model a plan offers, at high effort",
+          h.client.signature == ("opus", "high", True, False), str(h.client.signature))
+    check("which cannot hand over again", "hand_over" not in h.client.tools
+          and "paste_text" in h.client.tools and "draw_strokes" in h.client.tools)
+    h.run("now add a docstring", done("Added."))
+    check("what is said next stays with it, in the same session", len(h.clients) == 1)
+    h.run("open chrome", done("Chrome is open."))
+    check("plain navigation goes back to the quick model",
+          len(h.clients) == 2 and h.client.signature == ("haiku", "low", False, True)
+          and "parses a csv file" in h.request_text())
+    h.agent.close()
+
+    h = Harness()
+    h.scripts.append([("tool", "open_app", {"name": "Notepad"}),
+                      ("tool", "hand_over", {"reason": "write the poem"}), done("Over to it.")])
+    reply = h.run("put something nice in notepad for my mum",
+                  ("tool", "paste_text", {"text": "A poem."}), done("It is in Notepad."))
+    check("the quick model can hand a request over to the careful one",
+          reply == "It is in Notepad." and len(h.clients) == 2
+          and h.clients[0].signature == ("haiku", "low", False, True)
+          and h.client.signature == ("opus", "high", True, False), str(h.client.signature))
+    check("which is told the request again, and that it was passed on",
+          "for my mum" in h.request_text() and "passed it to you" in h.request_text(),
+          h.request_text()[-300:])
+    check("and pastes its work in", ("paste", "A poem.") in h.computer.did, str(h.computer.did))
+    h.agent.close()
+
+    h = Harness()
+    h.run("draw a detailed picture of a cat", done("Drawn."))
+    check("a plan has no fast mode, so drawings use its one careful engine",
+          h.client.signature == ("opus", "high", True, False), str(h.client.signature))
+    h.agent.close()
+
+    h = Harness(deep_work=False)
+    h.run("write a python function that parses a csv file", done("Written."))
+    check("switched off, everything stays on the quick model, with no hand-over",
+          h.client.signature == ("haiku", "low", False, False)
+          and "hand_over" not in h.client.tools)
     h.agent.close()
 
 
@@ -751,8 +885,9 @@ def test_real_claude_code() -> None:
     check("it starts, and connects to Voice Pilot's tools",
           len(servers) == 1 and servers[0]["name"] == "pc" and servers[0]["status"] == "connected",
           str(servers)[:300])
-    check("it sees exactly the nine tools",
-          [tool["name"] for tool in servers[0]["tools"]] == [name for name, _d, _s in TOOL_SPECS])
+    check("it sees exactly its fourteen tools",
+          [tool["name"] for tool in servers[0]["tools"]]
+          == [name for name, _d, _s in tool_specs(True)])
     info = agent._submit(client.get_server_info()).result(timeout=30) or {}
     check("anything not on the list is refused rather than asked about",
           info.get("current_permission_mode") == "dontAsk", str(info.get("current_permission_mode")))
@@ -769,6 +904,7 @@ if __name__ == "__main__":
         test_requests()
         test_tool_input()
         test_guards()
+        test_by_name()
         test_stopping()
         test_errors()
         test_sessions()

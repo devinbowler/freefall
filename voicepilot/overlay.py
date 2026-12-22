@@ -1,5 +1,5 @@
-"""What the user sees while working: the caption near the bottom of the screen, the
-yes/no prompt, the type-a-command bar and the tray icons."""
+"""What the user sees while working: the bar at the bottom of the screen and the
+caption it opens into, the yes/no prompt, the type-a-command bar and the tray icons."""
 from __future__ import annotations
 
 import ctypes
@@ -14,7 +14,7 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QVBoxLayout, QWidget)
 
-from . import theme, uia
+from . import APP_NAME, theme, uia
 
 WDA_EXCLUDEFROMCAPTURE = 0x11
 
@@ -27,6 +27,8 @@ COLORS = {
     "ok": "#3DBB7E",
     "error": "#F26D6D",
     "info": "#9A958A",
+    "muted": "#8E8A82",
+    "attentive": "#2FA36B",       # in conversation: follow-ups need no name
 }
 
 # The caption is a dark panel in both themes, like a media overlay.
@@ -34,6 +36,33 @@ _PANEL, _PANEL_EDGE, _PANEL_TEXT = QColor(27, 26, 24, 244), QColor(255, 255, 255
 _SHADOW = 22                      # room around the panel for its shadow
 _PAD_X, _PAD_Y, _MARK_W, _MAX_TEXT_W, _MAX_CHARS = 18, 13, 34, 560, 360
 _BARS = (0.5, 0.85, 1.0, 0.85, 0.5)
+# The bar at rest: a small pill at the bottom centre of the screen the mouse is on,
+# always there so the user knows the assistant is. A caption opens out of it and
+# closes back into it; nothing is created or shown at the moment a key is pressed.
+_REST_W, _REST_H = 46, 9
+_REST_GAP = 10                    # from the pill to the bottom of the work area
+_CAPTION_GAP = 40                 # from a caption to the bottom of the work area
+_OPEN_MS, _CLOSE_MS = 150, 120
+_REST_FILL = {"idle": QColor(27, 26, 24, 205), "muted": QColor(60, 58, 54, 150),
+              "attentive": QColor(27, 26, 24, 225)}
+_REST_DOT = {"idle": None, "muted": None, "attentive": QColor(47, 163, 107)}
+HWND_TOPMOST = -1
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+ctypes.windll.user32.SetWindowPos.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                              ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                              ctypes.c_uint)
+
+
+def screen_is_taken() -> bool:
+    """Is something using the whole screen (a film, a game, a slide show)? Then the
+    bar stays out of the way."""
+    state = ctypes.c_int(0)
+    try:
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+            return False
+    except (AttributeError, OSError):
+        return False
+    return state.value in (2, 3, 4)       # busy full screen, Direct3D full screen, presenting
 
 
 class Overlay(QWidget):
@@ -62,8 +91,23 @@ class Overlay(QWidget):
         self._fade.valueChanged.connect(lambda value: self.setWindowOpacity(float(value)))
         self._fade.finished.connect(self._faded)
         self._leaving = False
+        # The bar at rest, and the opening and closing between it and a caption.
+        self._resting = False           # is the bar kept on screen between captions?
+        self._rest_look = "idle"        # "idle", "muted" or "attentive"
+        self._open = 1.0                # 0: the pill at rest; 1: a caption fully open
+        self._closing = False
+        self._morph = QVariantAnimation(self)
+        self._morph.setEasingCurve(QEasingCurve.OutCubic)
+        self._morph.valueChanged.connect(self._morphed)
+        self._morph.finished.connect(self._morph_done)
+        self._rest_timer = QTimer(self)
+        self._rest_timer.setInterval(1000)
+        self._rest_timer.timeout.connect(self._keep_in_place)
+        self._rest_screen = None
+        self._out_of_the_way = False
         # Creating the native window now lets us mark it before it is ever shown.
         hwnd = int(self.winId())
+        self._hwnd = hwnd
         self.capture_excluded = bool(
             ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
         uia.register_pass_through(hwnd)
@@ -75,6 +119,7 @@ class Overlay(QWidget):
         text = " ".join(text.split())
         if len(text) > _MAX_CHARS:
             text = text[: _MAX_CHARS - 1].rstrip() + "…"
+        was_resting = self._kind == "rest" or self._closing
         self._kind, self._text = kind, text
         if kind != "listening":
             self._level = 0.0
@@ -87,9 +132,17 @@ class Overlay(QWidget):
         self._hide_timer.stop()
         if timeout_ms > 0:
             self._hide_timer.start(timeout_ms)
-        if not self.isVisible():
+        if self._resting and self.isVisible() and (was_resting or self._open < 1.0):
+            # Out of the pill: the same window, already on screen, grows into the
+            # caption. Nothing waits on a window being shown.
+            self._run_morph(1.0, _OPEN_MS)
+            if self.windowOpacity() < 1.0:
+                self.setWindowOpacity(1.0)
+        elif not self.isVisible():
+            self._open = 1.0
             self.setWindowOpacity(0.0)
             self.show()
+            self._raise()
             self._run_fade(1.0, 130)
         elif self._leaving or self.windowOpacity() < 1.0:
             self._run_fade(1.0, 90)
@@ -100,15 +153,47 @@ class Overlay(QWidget):
         self._level = max(min(rms * 14.0, 1.0), self._level * 0.7)
 
     def hide_now(self) -> None:
+        """Take the caption away at once (back to the bar at rest, if it is kept)."""
         self._hide_timer.stop()
         self._tick.stop()
         self._fade.stop()
-        self._leaving = False
-        self.hide()
+        self._morph.stop()
+        self._leaving = self._closing = False
+        if self._resting:
+            self._rest()
+        else:
+            self.hide()
+
+    def set_resting(self, on: bool, look: str = "idle") -> None:
+        """Keep the bar on screen between captions (``on``), and how it looks at rest:
+        "idle", "muted" or "attentive"."""
+        look = look if look in _REST_FILL else "idle"
+        changed = on != self._resting or look != self._rest_look
+        self._resting, self._rest_look = on, look
+        if not changed:
+            return
+        if on:
+            self._rest_timer.start()
+            if not self.showing:
+                self._rest()
+        else:
+            self._rest_timer.stop()
+            if self._kind == "rest":
+                self.hide()
+        self.update()
 
     @property
     def kind(self) -> str:
         return self._kind
+
+    @property
+    def showing(self) -> bool:
+        """Is a caption up (not just the bar at rest)?"""
+        return self.isVisible() and self._kind != "rest" and not self._closing
+
+    @property
+    def resting(self) -> bool:
+        return self._resting
 
     # -- internals ---------------------------------------------------------------
 
@@ -122,7 +207,60 @@ class Overlay(QWidget):
 
     def _fade_out(self) -> None:
         self._tick.stop()
-        self._run_fade(0.0, 180)
+        if self._resting:
+            self._closing = True
+            self._run_morph(0.0, _CLOSE_MS)      # back into the pill
+        else:
+            self._run_fade(0.0, 180)
+
+    def _run_morph(self, target: float, duration: int) -> None:
+        self._closing = target == 0.0
+        self._morph.stop()
+        self._morph.setDuration(max(int(duration * abs(target - self._open)), 1))
+        self._morph.setStartValue(self._open)
+        self._morph.setEndValue(target)
+        self._morph.start()
+
+    def _morphed(self, value) -> None:
+        self._open = float(value)
+        self.update()
+
+    def _morph_done(self) -> None:
+        if self._closing:
+            self._closing = False
+            self._rest()
+
+    def _rest(self) -> None:
+        """Become the pill at rest (or nothing, while something has the whole screen)."""
+        self._kind, self._text, self._open = "rest", "", 0.0
+        self._tick.stop()
+        self._out_of_the_way = screen_is_taken()
+        if self._out_of_the_way:
+            self.hide()
+            return
+        self._layout()
+        self.setWindowOpacity(1.0)
+        if not self.isVisible():
+            self.show()
+        self._raise()
+        self.update()
+
+    def _raise(self) -> None:
+        """Back to the top of the pile, without taking the keyboard from anyone."""
+        ctypes.windll.user32.SetWindowPos(self._hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+    def _keep_in_place(self) -> None:
+        """Once a second at rest: follow the mouse to another screen, step aside for
+        anything full-screen, and stay above windows that opened since."""
+        if not self._resting or self._kind != "rest":
+            return
+        taken = screen_is_taken()
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if taken != self._out_of_the_way or screen is not self._rest_screen:
+            self._rest()
+        elif not taken:
+            self._raise()
 
     def _faded(self) -> None:
         if self._leaving:
@@ -145,24 +283,69 @@ class Overlay(QWidget):
                                     Qt.TextWordWrap | Qt.AlignLeft, self._text or " ")
 
     def _layout(self) -> None:
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        self._rest_screen = screen
+        if self._kind == "rest":
+            width, height = _REST_W + 2 * _SHADOW, _REST_H + 2 * _SHADOW
+            self.setGeometry(area.center().x() - width // 2,
+                             area.bottom() - height - _REST_GAP + _SHADOW, width, height)
+            return
         rect = self._text_rect()
         width = _PAD_X + _MARK_W + rect.width() + _PAD_X + 4 + 2 * _SHADOW
         height = max(rect.height() + 2 * _PAD_Y, 46) + 2 * _SHADOW
-        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        area = screen.availableGeometry()
+        # With the bar kept, the window reaches down to where the pill sits, so the
+        # caption can open out of it and close back into it.
+        drop = (_CAPTION_GAP - _REST_GAP) if self._resting else 0
         self.setGeometry(area.center().x() - width // 2,
-                         area.bottom() - height - 40 + _SHADOW, width, height)
+                         area.bottom() - height - _CAPTION_GAP + _SHADOW, width, height + drop)
+
+    def _caption_rect(self) -> QRectF:
+        """Where a fully open caption is drawn in the window."""
+        drop = (_CAPTION_GAP - _REST_GAP) if self._resting and self._kind != "rest" else 0
+        return QRectF(self.rect()).adjusted(_SHADOW, _SHADOW, -_SHADOW, -_SHADOW - drop)
+
+    def _pill_rect(self) -> QRectF:
+        """Where the pill at rest is drawn in the window."""
+        bottom = self.height() - _SHADOW
+        return QRectF(self.width() / 2 - _REST_W / 2, bottom - _REST_H, _REST_W, _REST_H)
 
     def panel_rect(self) -> QRectF:
-        """The visible panel, inside the margin kept for its shadow."""
-        return QRectF(self.rect()).adjusted(_SHADOW, _SHADOW, -_SHADOW, -_SHADOW)
+        """The visible panel, inside the margin kept for its shadow: the caption, the
+        pill, or on the way between them."""
+        if self._kind == "rest":
+            return self._pill_rect()
+        full = self._caption_rect()
+        if self._open >= 1.0 or not self._resting:
+            return full
+        pill, t = self._pill_rect(), self._open
+        return QRectF(pill.left() + (full.left() - pill.left()) * t,
+                      pill.top() + (full.top() - pill.top()) * t,
+                      pill.width() + (full.width() - pill.width()) * t,
+                      pill.height() + (full.height() - pill.height()) * t)
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         box = self.panel_rect()
         radius = min(box.height() / 2, 23.0)
-        theme.paint_card(painter, box, radius, _PANEL, _PANEL_EDGE, shadow=_SHADOW)
+        if self._kind == "rest":
+            theme.paint_card(painter, box, radius, _REST_FILL[self._rest_look],
+                             QColor(255, 255, 255, 46), shadow=6)
+            dot = _REST_DOT[self._rest_look]
+            if dot is not None:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(dot)
+                painter.drawEllipse(box.center(), 2.2, 2.2)
+            painter.end()
+            return
+        opened = self._open if self._resting else 1.0
+        theme.paint_card(painter, box, radius, _PANEL, _PANEL_EDGE,
+                         shadow=max(int(_SHADOW * opened) // 2 * 2, 6))
+        if opened < 0.55:               # still mostly the pill: no room for words yet
+            painter.end()
+            return
+        painter.setOpacity(min((opened - 0.55) / 0.35, 1.0))
 
         accent = QColor(theme.DARK.accent)
         centre = QPointF(box.left() + _PAD_X + 9, box.center().y())
@@ -229,7 +412,7 @@ class AgentCursor(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setFixedSize(self.WIDTH, self.HEIGHT)
         self._font = theme.ui_font(9, QFont.DemiBold)
-        self._label = "Voice Pilot"
+        self._label = APP_NAME
         self._pulse = 0.0
         self._active = False
         self._follow = QTimer(self)
@@ -422,13 +605,13 @@ class ConfirmDialog(QDialog, _Floating):
     def __init__(self, action: str, details: str, timeout_s: int = 120) -> None:
         super().__init__(None, Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self._init_floating()
-        self.setWindowTitle("Voice Pilot")
+        self.setWindowTitle(APP_NAME)
         self._done = False
         self._timeout = max(timeout_s * 1000, 1)
         self._left = 1.0
 
         badge = theme.Icon(theme.ICON_SHIELD, 15)
-        heading = theme.label("Voice Pilot wants to", "hint")
+        heading = theme.label(f"{APP_NAME} wants to", "hint")
         top = QHBoxLayout()
         top.setSpacing(8)
         top.addWidget(badge)
@@ -531,14 +714,18 @@ class ConfirmDialog(QDialog, _Floating):
 
 
 class CommandBar(QWidget, _Floating):
-    """A one-line box for typing a request instead of saying it."""
+    """A one-line box for typing a request instead of saying it. Opened from the tray
+    menu, or by simply starting to type after a tap of the talk key: then it opens low
+    on the screen, where the bar is, and the first keys reach it through :meth:`feed`
+    until it has the keyboard itself."""
 
     submitted = Signal(str)
+    dismissed = Signal()            # put away without sending anything
 
     def __init__(self) -> None:
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self._init_floating()
-        self.setWindowTitle("Voice Pilot")
+        self.setWindowTitle(APP_NAME)
         s = self.SHADOW
         row = QHBoxLayout(self)
         row.setContentsMargins(s + 20, s + 16, s + 16, s + 16)
@@ -558,19 +745,45 @@ class CommandBar(QWidget, _Floating):
         row.addWidget(hint)
         self.setFixedSize(640 + 2 * s, 60 + 2 * s)
 
-    def present(self) -> None:
+    def present(self, low: bool = False) -> None:
+        """Show the box, empty. ``low``: where the bar is, opened by typing."""
         self.input.clear()
-        self._centre_on_screen(0.26)
+        self._fed = low                 # its first keys may come through feed()
+        self._was_active = False
+        self._sending = False
+        if low:
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+            area = screen.availableGeometry()
+            self.move(area.center().x() - self.width() // 2,
+                      area.bottom() - _CAPTION_GAP - self.height() + self.SHADOW)
+        else:
+            self._centre_on_screen(0.26)
         self.show()
         self.raise_()
         self.activateWindow()
         self.input.setFocus()
 
+    def feed(self, text: str) -> None:
+        """Keys typed before the box had the keyboard ("\\b": Backspace, "\\n": Return)."""
+        for ch in text:
+            if ch == "\b":
+                self.input.backspace()
+            elif ch == "\n":
+                self._submit()
+            elif ch.isprintable():
+                self.input.insert(ch)
+
     def _submit(self) -> None:
         text = self.input.text().strip()
         if text:
+            self._sending = True
             self.hide()
             self.submitted.emit(text)
+
+    def hideEvent(self, event) -> None:
+        if not getattr(self, "_sending", False):
+            self.dismissed.emit()
+        super().hideEvent(event)
 
     def paintEvent(self, _event) -> None:
         self._paint_card().end()
@@ -583,9 +796,13 @@ class CommandBar(QWidget, _Floating):
         return False
 
     def changeEvent(self, event) -> None:
-        # Clicking anywhere else puts the bar away.
-        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
-            self.hide()
+        # Clicking anywhere else puts the bar away. (Opened by typing, it may not have
+        # the keyboard yet: then it stays until it has had it once.)
+        if event.type() == QEvent.ActivationChange:
+            if self.isActiveWindow():
+                self._was_active = True
+            elif getattr(self, "_was_active", True) or not getattr(self, "_fed", False):
+                self.hide()
         super().changeEvent(event)
 
 

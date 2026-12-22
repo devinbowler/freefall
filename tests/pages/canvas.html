@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VP test canvas | strokes=0</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font: 14px system-ui, sans-serif; }
+  #bar { position: fixed; left: 0; top: 0; right: 0; height: 120px; background: #eef0f3;
+         padding: 10px; box-sizing: border-box; }
+  #code { width: 520px; height: 84px; font: 13px Consolas, monospace; }
+  #log { position: fixed; right: 12px; top: 12px; width: 420px; color: #555; font-size: 12px; }
+  canvas { position: fixed; left: 0; top: 120px; touch-action: none; cursor: crosshair; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <textarea id="code" aria-label="Code" placeholder="Code goes here"></textarea>
+  <div id="log"></div>
+</div>
+<canvas id="pad"></canvas>
+<script>
+// A made-up sketching page for tests\test_canvas.py. It draws what the mouse draws and
+// reports what it received in the window title, where the test reads it.
+const pad = document.getElementById("pad");
+const ctx = pad.getContext("2d");
+const code = document.getElementById("code");
+const strokes = [];          // each: {points: [[x, y], ...], finished: bool}
+let current = null;
+
+function size() {
+  pad.width = innerWidth;
+  pad.height = innerHeight - 120;
+  redraw();
+}
+
+function redraw() {
+  ctx.clearRect(0, 0, pad.width, pad.height);
+  ctx.lineWidth = 3; ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#222";
+  for (const stroke of strokes) {
+    ctx.beginPath();
+    stroke.points.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    if (stroke.points.length === 1) ctx.lineTo(stroke.points[0][0] + 0.1, stroke.points[0][1]);
+    ctx.stroke();
+  }
+}
+
+function describe(stroke) {
+  const xs = stroke.points.map(p => p[0]), ys = stroke.points.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  // How close did any received point come to the top-right corner of the stroke's box?
+  // (A stroke that turns a sharp corner there shows whether the corner was cut.)
+  const corner = Math.min(...stroke.points.map(([x, y]) => Math.hypot(x - x1, y - y0)));
+  let longest = 0;
+  for (let i = 1; i < stroke.points.length; i++) {
+    longest = Math.max(longest, Math.hypot(stroke.points[i][0] - stroke.points[i - 1][0],
+                                           stroke.points[i][1] - stroke.points[i - 1][1]));
+  }
+  return [stroke.points.length, Math.round(x1 - x0), Math.round(y1 - y0), Math.round(corner),
+          Math.round(longest), stroke.finished ? 1 : 0].join(",");
+}
+
+function report() {
+  const text = code.value;
+  document.title = `VP test canvas | strokes=${strokes.length}` +
+    ` | each=${strokes.map(describe).join(";")}` +
+    ` | text=${text.length},${text.split("\n").length},${text.slice(0, 8)}` +
+    ` | scale=${devicePixelRatio}`;
+  document.getElementById("log").textContent = document.title;
+}
+
+pad.addEventListener("pointerdown", e => {
+  pad.setPointerCapture(e.pointerId);
+  current = {points: [[e.offsetX, e.offsetY]], finished: false};
+  strokes.push(current);
+  redraw(); report();
+});
+pad.addEventListener("pointermove", e => {
+  if (!current) return;
+  const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  for (const one of events.length ? events : [e]) current.points.push([one.offsetX, one.offsetY]);
+  redraw();
+});
+pad.addEventListener("pointerup", e => {
+  if (!current) return;
+  current.points.push([e.offsetX, e.offsetY]);
+  current.finished = true;
+  current = null;
+  redraw(); report();
+});
+code.addEventListener("input", report);
+addEventListener("resize", size);
+size(); report();
+</script>
+</body>
+</html>

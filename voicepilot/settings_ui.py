@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, 
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__, account, router, theme
+from .wake import NAME
 from .audio import input_device_names
 from .config import (CURSOR_SPEEDS, FROZEN, ROOT, Settings, delete_api_key, get_api_key,
                      plan_included, save_settings, set_api_key)
@@ -31,8 +32,12 @@ _WARM_CHOICES = [(0, "Only while I am talking"),
                  (45, "For 45 seconds after each use"),
                  (300, "For 5 minutes after each use"),
                  (-1, "Always")]
-_TALK_HELP = ("Hold it and speak, then let go. Or tap it once to keep listening hands-free. "
-              "Esc cancels or stops the assistant.")
+_TALK_HELP = ("Tap it and speak: it stops listening when you stop. Or hold it while you "
+              "speak and let go. Esc cancels or stops the assistant.")
+_MUTE_HELP = ("Press it once to mute: the microphone switches off and nothing is heard. Press "
+              "it again to listen. Esc stops the assistant.")
+_LISTEN_MODES = [("always", "Always, by name"), ("hold", "With a key")]
+_MEMORY_MODES = [("auto", "Automatic"), ("ready", "Always ready"), ("light", "Lightest")]
 _SIGN_IN_POLL_MS, _SIGN_IN_POLLS = 3000, 100
 
 
@@ -215,7 +220,7 @@ class SettingsDialog(QDialog):
         inner = QVBoxLayout(banner)
         inner.setContentsMargins(16, 12, 16, 12)
         inner.setSpacing(2)
-        inner.addWidget(theme.label("Welcome to Voice Pilot", "rowTitle"))
+        inner.addWidget(theme.label(f"Welcome to {APP_NAME}", "rowTitle"))
         inner.addWidget(theme.label(
             "Connect Claude below, then hold your talk key and say what you want done.",
             "rowDesc", wrap=True))
@@ -231,13 +236,21 @@ class SettingsDialog(QDialog):
         keys.addWidget(self._change)
         keys.addStretch(1)
         self._combo_note = theme.label(_TALK_HELP, "rowDesc", wrap=True)
+        self._key_title = theme.label("Talk key", "rowTitle")
         talk = QWidget()
         box = QVBoxLayout(talk)
         box.setContentsMargins(16, 15, 16, 15)
         box.setSpacing(10)
-        box.addWidget(theme.label("Talk key", "rowTitle"))
+        box.addWidget(self._key_title)
         box.addLayout(keys)
         box.addWidget(self._combo_note)
+        self._listen = theme.Segmented(_LISTEN_MODES, self._settings.listen_mode)
+        self._listen.changed.connect(lambda _mode: self._sync_listen())
+        self._sync_listen()
+        self._follow_ups = theme.Toggle(self._settings.follow_ups)
+        self._show_bar = theme.Toggle(self._settings.show_bar)
+        self._memory = theme.Segmented(_MEMORY_MODES, self._settings.memory)
+        self._deep_work = theme.Toggle(self._settings.deep_work)
 
         self._autostart = theme.Toggle()
         self._autostart_was = autostart_enabled()
@@ -245,10 +258,35 @@ class SettingsDialog(QDialog):
         self._sounds = theme.Toggle(self._settings.sounds)
         self._theme = theme.Segmented(_THEME_LABELS, self._settings.theme)
         return _page(
-            "General", "Your talk key, and how Voice Pilot fits into Windows.",
-            theme.card(talk),
+            "General", f"How it listens, and how {APP_NAME} fits into Windows.",
             theme.card(
-                theme.row("Start with Windows", "Launch Voice Pilot when you sign in.",
+                theme.row("Listening", f"Always: say “Hey {NAME}” and what you want, from "
+                                       "anywhere in the room. Nothing is kept or sent until "
+                                       "it hears its name.", self._listen),
+                talk,
+                theme.row("Conversation", f"After you speak to {NAME}, it stays attentive "
+                                          "for a minute or so: say what you want next without "
+                                          "its name. It ignores talk meant for someone else, "
+                                          "and “thanks” ends it. Needs an API key.",
+                          self._follow_ups)),
+            theme.card(
+                theme.row("Careful work", "Code, drawings and longer writing go to the most "
+                                          "capable model, which thinks before it acts. Slower, "
+                                          "and costs more per request, but far better at "
+                                          "making things. Everyday requests stay quick.",
+                          self._deep_work),
+                theme.row("Memory", "The speech model is most of what this app keeps in "
+                                    "memory. Automatic keeps it ready on a PC with room, and "
+                                    "puts it away after a quiet spell on one that is short "
+                                    "(the next request then starts a few seconds slower).",
+                          self._memory)),
+            theme.card(
+                theme.row("Show the bar", "A small bar at the bottom of the screen shows "
+                                          f"{APP_NAME} is there, and opens into what it "
+                                          "hears and does. Clicks pass through it, and it "
+                                          "steps aside for anything full-screen.",
+                          self._show_bar),
+                theme.row("Start with Windows", f"Launch {APP_NAME} when you sign in.",
                           self._autostart),
                 theme.row("Sounds", "A short tone when listening starts and stops, and when a "
                                     "task finishes.", self._sounds),
@@ -320,7 +358,7 @@ class SettingsDialog(QDialog):
         box.addWidget(api_pane)
 
         return _page(
-            "Claude", "How Voice Pilot reaches Claude. It always uses the model and settings "
+            "Claude", f"How {APP_NAME} reaches Claude. It always uses the model and settings "
                       "that measured fastest for the connection: Opus 5.5 in fast mode with "
                       "an API key, Haiku 5.5 on a Claude plan.",
             theme.card(connection))
@@ -373,7 +411,7 @@ class SettingsDialog(QDialog):
             item.addWidget(theme.label(line, "rowDesc", wrap=True), 1)
             box.addLayout(item)
         return _page(
-            "Safety", "Voice Pilot works on your real desktop, so it is careful by default.",
+            "Safety", f"{APP_NAME} works on your real desktop, so it is careful by default.",
             theme.card(
                 theme.row("Stop when I move the mouse", "Taking the mouse back halts the "
                                                         "assistant straight away.",
@@ -381,7 +419,7 @@ class SettingsDialog(QDialog):
                 theme.row("Send a screenshot with each request", "Saves a step, so commands "
                                                                  "start sooner.", self._shot)),
             theme.card(
-                theme.row("Show Voice Pilot's pointer", "A tag follows the mouse while it "
+                theme.row(f"Show {APP_NAME}'s pointer", "A tag follows the mouse while it "
                                                         "works, so you can tell its hand "
                                                         "from yours.", self._show_cursor),
                 theme.row("Pointer speed", "How fast it moves between things and types. "
@@ -402,6 +440,13 @@ class SettingsDialog(QDialog):
         row.addWidget(self._save)
         return row
 
+    def _sync_listen(self) -> None:
+        """The key means something different in each way of listening."""
+        always = self._listen.currentData() == "always"
+        self._key_title.setText("Mute key" if always else "Talk key")
+        if not self._capturing:
+            self._combo_note.setText(_MUTE_HELP if always else _TALK_HELP)
+
     def _go(self, index: int) -> None:
         self._pages.setCurrentIndex(index)
         self._nav[index].setChecked(True)
@@ -415,7 +460,7 @@ class SettingsDialog(QDialog):
     def _start_capture(self) -> None:
         if self._hotkeys is None or not self._hotkeys.running:
             self._combo_note.setText("The keyboard listener is not running, so the key cannot "
-                                     "be changed right now. Restart Voice Pilot.")
+                                     f"be changed right now. Restart {APP_NAME}.")
             return
         if self._capturing:
             return
@@ -532,6 +577,11 @@ class SettingsDialog(QDialog):
     def _save_and_close(self) -> None:
         settings = self._settings
         settings.hotkey = list(self._combo)
+        settings.listen_mode = self._listen.currentData()
+        settings.follow_ups = self._follow_ups.isChecked()
+        settings.show_bar = self._show_bar.isChecked()
+        settings.memory = self._memory.currentData()
+        settings.deep_work = self._deep_work.isChecked()
         settings.connection = self._connection.currentData()
         settings.theme = self._theme.currentData()
         settings.mic_device = self._mic.currentData()

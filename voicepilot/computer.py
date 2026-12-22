@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 import mss
+import numpy as np
 from PIL import Image
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -435,16 +436,41 @@ class Monitor:
         return self.left <= x < self.left + self.width and self.top <= y < self.top + self.height
 
 
+_monitors: tuple[float, list[Monitor]] = (0.0, [])
+
+
 def list_monitors() -> list[Monitor]:
+    """The displays, left to right as Windows numbers them. Asked for many times per
+    action, so the answer is kept for a second."""
+    global _monitors
+    read_at, monitors = _monitors
+    if monitors and time.monotonic() - read_at < 1.0:
+        return list(monitors)
     with mss.mss() as sct:
-        return [Monitor(i, m["left"], m["top"], m["width"], m["height"])
-                for i, m in enumerate(sct.monitors[1:], start=1)]
+        monitors = [Monitor(i, m["left"], m["top"], m["width"], m["height"])
+                    for i, m in enumerate(sct.monitors[1:], start=1)]
+    _monitors = (time.monotonic(), monitors)
+    return list(monitors)
+
+
+_capture = threading.local()       # one screen-capture handle per thread, kept open
+
+
+def _raw_grab(left: int, top: int, width: int, height: int):
+    region = {"left": left, "top": top, "width": width, "height": height}
+    sct = getattr(_capture, "sct", None)
+    if sct is not None:
+        try:
+            return sct.grab(region)
+        except Exception:               # e.g. the displays were rearranged: start afresh
+            _capture.sct = None
+    _capture.sct = sct = mss.mss()
+    return sct.grab(region)
 
 
 def _grab(left: int, top: int, width: int, height: int) -> Image.Image:
-    with mss.mss() as sct:
-        shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
-        return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    shot = _raw_grab(left, top, width, height)
+    return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
 
 # ---------------------------------------------------------------------- pacing
@@ -459,6 +485,11 @@ PACES: dict[str, dict[str, float]] = {
     "fast": {"base": 0.0, "pps": 1e9, "max_glide": 0.0, "dwell": 0.0, "cps": 0.0},  # instant
 }
 GLIDE_HZ = 120
+# The pen's speed while drawing, in screen pixels a second, for each pointer pace.
+# Fast enough that a picture of sixty strokes takes seconds, slow enough that a
+# canvas which samples the mouse once a frame still gets a point every inch or less.
+DRAW_PPS = {"relaxed": 900.0, "normal": 1800.0, "fast": 3200.0}
+DRAW_STEP = 5.0               # pixels between two positions of the pen
 MAX_TYPING_SECONDS = 8.0      # long text speeds up so one type action never takes longer
 
 
@@ -654,7 +685,13 @@ class Computer:
 
         Does not move the coordinate reference; only :meth:`capture` does that."""
         m = self._pick_monitor()
-        return _grab(m.left, m.top, m.width, m.height).convert("L").resize(size, Image.BILINEAR)
+        shot = _raw_grab(m.left, m.top, m.width, m.height)
+        # A sparse grid of sample points is enough to notice change, and costs almost
+        # nothing next to shrinking the whole picture (this runs many times a second).
+        pixels = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+        rows = np.linspace(0, shot.height - 1, size[1]).astype(int)
+        cols = np.linspace(0, shot.width - 1, size[0]).astype(int)
+        return Image.fromarray(np.ascontiguousarray(pixels[rows][:, cols, 1]))
 
     def zoom(self, region) -> list[dict]:
         try:
@@ -757,10 +794,13 @@ class Computer:
         finally:
             _send([_key_input(vk, True) for vk in reversed(mods)])
 
-    def _click(self, down: int, up: int, count: int, coordinate, text) -> str:
+    def _click(self, down: int, up: int, count: int, coordinate, text,
+               screen: tuple[int, int] | None = None) -> str:
         self._check_takeover()
-        if coordinate is not None:
-            self._glide_to(*self.to_screen(coordinate))
+        if screen is None and coordinate is not None:
+            screen = self.to_screen(coordinate)
+        if screen is not None:
+            self._glide_to(*screen)
             self._dwell()
             self._check_takeover()
         self._wait_for_user_modifiers()
@@ -781,6 +821,12 @@ class Computer:
 
     def left_click(self, coordinate=None, text=None) -> str:
         return self._click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1, coordinate, text)
+
+    def click_point(self, sx: int, sy: int) -> str:
+        """Left-click a point given in screen pixels (not screenshot coordinates): the
+        pointer glides there in view, exactly as for a click the model aims itself."""
+        return self._click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1, None, None,
+                           screen=(int(sx), int(sy)))
 
     def right_click(self, coordinate=None, text=None) -> str:
         return self._click(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 1, coordinate, text)
@@ -843,6 +889,115 @@ class Computer:
 
         self._with_modifiers(text, drag)
         self._note_cursor()
+        return "OK"
+
+    def draw_paths(self, paths: list[list[tuple[int, int]]]) -> str:
+        """Draw freehand: for each path, press the left button at its first point, move
+        through the rest and release. Points are screen pixels. The pen keeps a steady
+        speed and rests a moment in sharp corners, so the app sees every turn."""
+        self._check_takeover()
+        self._wait_for_user_modifiers()
+        speed = DRAW_PPS.get(self.pace, DRAW_PPS["normal"])
+        first = True
+        for path in paths:
+            if not path:
+                continue
+            self.check_stop()
+            self._check_takeover()
+            if first:
+                self._glide_to(*path[0])        # in view: the user sees where it begins
+                first = False
+            else:
+                self._move_to(*path[0])
+            time.sleep(0.012)
+            _send([_mouse_input(MOUSEEVENTF_LEFTDOWN)])
+            self._left_down = True
+            try:
+                time.sleep(0.02)
+                self._trace(path, speed)
+                time.sleep(0.02)
+            finally:
+                _send([_mouse_input(MOUSEEVENTF_LEFTUP)])
+                self._left_down = False
+            time.sleep(0.012)
+        self._note_cursor()
+        self._pointer_event("click")
+        return "OK"
+
+    def _trace(self, path: list[tuple[int, int]], speed: float) -> None:
+        """Move the pen along ``path`` (button already down) at ``speed``."""
+        began = time.perf_counter()
+        travelled = 0.0
+        moves = 0
+        heading: float | None = None
+        # The pen is put somewhere new every few milliseconds, which would hide a
+        # hand on the mouse from the usual check. So add up how far the pointer
+        # strays from where it was put: a resting mouse strays nowhere.
+        strayed, strayed_since = 0.0, began
+        x, y = path[0]
+        for tx, ty in path[1:]:
+            distance = math.hypot(tx - x, ty - y)
+            if distance < 0.5:
+                continue
+            turn = math.atan2(ty - y, tx - x)
+            if heading is not None:
+                bend = abs((turn - heading + math.pi) % (2 * math.pi) - math.pi)
+                if bend > 0.6:                  # a corner: let the app catch up with it
+                    time.sleep(0.016)
+                    began += 0.016
+            heading = turn
+            steps = max(1, int(math.ceil(distance / DRAW_STEP)))
+            for step in range(1, steps + 1):
+                if self.detect_takeover and self._agent_cursor is not None:
+                    cx, cy = cursor_pos()
+                    strayed += math.hypot(cx - self._agent_cursor[0], cy - self._agent_cursor[1])
+                    now = time.perf_counter()
+                    if strayed > 30:
+                        self.stop_event.set()
+                        raise Stopped("you moved the mouse")
+                    if now - strayed_since > 0.3:
+                        strayed, strayed_since = 0.0, now
+                self._move_to(int(round(x + (tx - x) * step / steps)),
+                              int(round(y + (ty - y) * step / steps)))
+                moves += 1
+                due = began + (travelled + distance * step / steps) / speed
+                wait = due - time.perf_counter()
+                if wait > 0.001:
+                    time.sleep(wait)
+                if moves % 24 == 0:
+                    self.check_stop()
+            travelled += distance
+            x, y = tx, ty
+
+    def paste_text(self, text: str) -> str:
+        """Put ``text`` where the keyboard focus is in one go, through the clipboard
+        (Ctrl+V), then give the clipboard back what the user had on it."""
+        from . import clipboard
+        if not isinstance(text, str) or not text:
+            raise InputError("text must be a non-empty string")
+        self._check_takeover()
+        self._wait_for_user_modifiers()
+        saved = clipboard.snapshot()
+        try:
+            clipboard.set_text(text)
+        except clipboard.ClipboardBusy as err:
+            raise InputError(f"could not paste: {err}. Type it instead.") from None
+        try:
+            time.sleep(0.03)
+            _send([_key_input(_VK_CONTROL, False)])
+            try:
+                time.sleep(0.02)
+                _send([_key_input(0x56, False)])
+                time.sleep(0.015)
+                _send([_key_input(0x56, True)])
+            finally:
+                _send([_key_input(_VK_CONTROL, True)])
+            # The app reads the clipboard when it gets round to the key press: give it
+            # time before the user's own clipboard goes back.
+            self.sleep(0.45 + min(len(text) / 400_000, 1.0))
+        finally:
+            if saved is not None:
+                clipboard.restore(saved)
         return "OK"
 
     def cursor_position(self) -> str:

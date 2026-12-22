@@ -137,6 +137,44 @@ def test_overlay() -> None:
     overlay.show_message("info", "Bye", 150)
     pump(0.7)
     check("hides itself after its timeout", not overlay.isVisible())
+
+    # The bar: a small pill that is always there, which captions open out of.
+    overlay.set_resting(True)
+    pump(0.2)
+    area = app.screenAt(overlay.geometry().center()).availableGeometry()
+    pill = overlay.panel_rect()
+    check("at rest it is a small pill at the bottom centre of the screen",
+          overlay.isVisible() and overlay.kind == "rest" and not overlay.showing
+          and pill.width() < 60 and pill.height() < 14
+          and abs(overlay.geometry().center().x() - area.center().x()) <= 2
+          and area.bottom() - overlay.geometry().bottom() < 40, f"{overlay.geometry()} {pill}")
+    style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+    check("still click-through, and it took no focus",
+          bool(style & 0x20) and bool(style & 0x08000000)
+          and ctypes.windll.user32.GetForegroundWindow() != hwnd)
+    shown_at = time.perf_counter()
+    overlay.show_message("listening", "Listening")
+    app.processEvents()
+    check("a caption opens out of it at once: the same window, already on screen",
+          overlay.showing and overlay.isVisible() and overlay.kind == "listening"
+          and time.perf_counter() - shown_at < 0.05, f"{time.perf_counter() - shown_at:.3f}s")
+    pump(0.35)
+    check("and is fully open within a fraction of a second",
+          overlay.panel_rect().width() > 100 and overlay._open == 1.0, f"{overlay.panel_rect()}")
+    overlay.show_message("ok", "Done.", 150)
+    pump(0.6)
+    check("when the caption goes, the pill stays",
+          overlay.isVisible() and overlay.kind == "rest" and not overlay.showing
+          and overlay.panel_rect().width() < 60)
+    overlay.show_message("busy", "Working")
+    pump(0.1)
+    overlay.hide_now()
+    check("hiding a caption at once leaves the pill too",
+          overlay.isVisible() and overlay.kind == "rest")
+    overlay.set_resting(True, "muted")
+    check("the pill shows whether it is muted or in conversation", overlay._rest_look == "muted")
+    overlay.set_resting(False)
+    check("switched off, nothing is left on screen", not overlay.isVisible())
     overlay.close()
 
 
@@ -242,6 +280,13 @@ def test_settings() -> None:
         dialog.show()
         pump(0.3)
         check("shows the current talk key", dialog._combo_label.text() == "Ctrl+Shift+Space")
+        check("always listening is the default, and the key is then a mute key",
+              dialog._listen.currentData() == "always" and dialog._key_title.text() == "Mute key"
+              and "mute" in dialog._combo_note.text().lower())
+        dialog._listen.setCurrentData("hold")
+        dialog._sync_listen()
+        check("holding a key is the other way, and the key is then a talk key",
+              dialog._key_title.text() == "Talk key" and "Tap it and speak" in dialog._combo_note.text())
         check("no model, effort or fast-mode choice is offered (chosen by measurement)",
               not hasattr(dialog, "_model") and not hasattr(dialog, "_effort")
               and not hasattr(dialog, "_fast"))
@@ -291,7 +336,8 @@ def test_settings() -> None:
         check("values carried over", new.hotkey == [0x11, 0x5B]
               and new.mic_warm_seconds == -1 and new.sounds is False
               and new.attach_screenshot is True and new.stop_on_mouse_takeover is True
-              and new.connection == "plan" and new.theme == "dark")
+              and new.connection == "plan" and new.theme == "dark"
+              and new.listen_mode == "hold")
         check("the caller's settings are untouched until applied",
               original.hotkey == [0x11, 0x10, 0x20])
         check("window closed", not dialog.isVisible())
@@ -434,7 +480,7 @@ def test_controller() -> None:
     print("app state machine (stand-in for Claude, real speech model)")
     is_connected = [True]
     vp_app.connected = lambda settings: is_connected[0]
-    vp_app.load_settings = lambda: Settings(sounds=False)
+    vp_app.load_settings = lambda: Settings(sounds=False, listen_mode="hold")
     controller = Controller(app)
     check("the plan connection is used by default", controller.worker.agent.kind == "plan")
     fake = FakeAgent()
@@ -448,7 +494,10 @@ def test_controller() -> None:
     print(f"      ready {time.perf_counter() - started:.1f}s after launch")
     check("tray icon shown", controller.tray.isVisible())
     pump(0.2)
-    check("announces it is ready", "Ready. Hold Ctrl+Shift+Space and speak." == controller.overlay._text)
+    check("announces it is ready, and how to use the key",
+          "Ready. Tap Ctrl+Shift+Space and speak, or hold it while you speak."
+          == controller.overlay._text, controller.overlay._text)
+    check("the bar is kept on screen", controller.overlay.resting)
 
     # A typed request runs and its reply is shown.
     controller._submit_text("open chrome")
@@ -542,8 +591,75 @@ def test_controller() -> None:
     controller._on_key_down()
     pump(0.1)
     controller._on_key_up()
-    check("a quick tap latches hands-free listening", controller.state == LISTENING and controller.latched
-          and "when done" in controller.overlay._text)
+    check("a quick tap keeps it listening until they stop",
+          controller.state == LISTENING and controller.latched
+          and controller.overlay.kind == "listening")
+
+    # When has someone who tapped finished speaking? It depends on what they said.
+    from voicepilot import app as app_module
+    now = time.monotonic()
+    controller.quiet_since = now - 0.2
+
+    def heard(text: str, read_after_quiet: bool = True) -> float:
+        controller.partial_text = text
+        controller.partial_from = controller.quiet_since + (0.1 if read_after_quiet else -0.5)
+        return controller._quiet_needed()
+
+    check("a finished sentence needs only a short silence",
+          heard("Open Chrome and go to Gmail.") == app_module.DONE_SECONDS < 1.0)
+    check("one left hanging is given time to think",
+          heard("Can you open up a TL draw page and could you draw like")
+          == app_module.HANGING_SECONDS >= 3.0)
+    check("words with no full stop fall in between",
+          heard("open chrome") == app_module.PAUSE_SECONDS)
+    check("until the words up to the silence have been read, the plain rule holds",
+          heard("Open Chrome.", read_after_quiet=False) == app_module.QUIET_SECONDS)
+    controller.partial_text, controller.quiet_since = "", None
+    quiet_room, loud_room = 0.00005, 0.004
+    controller.vad.reset()
+    for step in range(40):
+        controller.vad.feed(quiet_room, now + step * 0.06)
+    soft = controller._speech_level()
+    for step in range(400):
+        controller.vad.feed(loud_room, now + 3 + step * 0.06)
+    check("how loud counts as speech follows the room: lower in a quiet one",
+          0.003 < soft < app_module.SPEECH_LEVEL
+          and controller._speech_level() == app_module.SPEECH_LEVEL
+          and controller._quiet_level() < controller._speech_level(),
+          f"{soft} {controller._speech_level()}")
+    noisy_room = 0.018                      # (measured here once: music on, people talking)
+    for step in range(400):
+        controller.vad.feed(noisy_room, now + 40 + step * 0.06)
+    check("and in a noisy one, quiet still means quieter than the room's own noise is not",
+          controller._speech_level() > app_module.SPEECH_LEVEL
+          and noisy_room < controller._quiet_level() < controller._speech_level(),
+          f"{controller._quiet_level()} {controller._speech_level()}")
+    controller.vad.reset()
+
+    # Short of memory: the speech model is put away when idle, and comes back at a key press.
+    controller._on_escape()
+    pump(0.2)
+    transcriber = controller.worker.transcriber
+    controller.settings.memory = "light"
+    controller._mind_memory()
+    check("the speech model stays while it was used lately", transcriber.loaded)
+    long_ago = time.monotonic() - 3600
+    controller.last_active = transcriber.last_used = long_ago
+    controller._mind_memory()
+    check("after a quiet spell on a PC short of memory, it is put away", not transcriber.loaded)
+    controller.settings.memory = "ready"
+    controller._on_key_down()
+    check("the next key press starts loading it again, while they speak",
+          controller.state == LISTENING and wait_until(lambda: transcriber.loaded, 40))
+    controller._on_escape()
+    controller.last_active = transcriber.last_used = long_ago
+    controller._mind_memory()
+    check("set to always ready, it is never put away", transcriber.loaded)
+    controller.settings.memory = "auto"
+    pump(0.2)
+    controller._on_key_down()
+    pump(0.1)
+    controller._on_key_up()
     pump(0.5)
     controller._on_key_cancel()
     check("another shortcut's keys do not cancel hands-free", controller.state == LISTENING)
@@ -552,9 +668,107 @@ def test_controller() -> None:
     pump(0.6)
     controller._on_key_cancel()
     check("talk keys that became another shortcut cancel quietly", controller.state == IDLE
-          and not controller.overlay.isVisible())
+          and not controller.overlay.showing)
     pump(0.3)
     check("nothing was sent by any of that", len(fake.requests) == before)
+
+    # Typing instead of talking: tap the key, then just type.
+    watched: list = []
+    real_watch, real_unwatch = controller.hotkeys.watch_typing, controller.hotkeys.stop_typing
+    controller.hotkeys.watch_typing = lambda cb: watched.append(cb)
+    controller.hotkeys.stop_typing = lambda: watched.append(None)
+    before = len(fake.requests)
+    try:
+        controller._on_key_down()
+        pump(0.1)
+        controller._on_key_up()
+        check("after a tap the caption says typing works too",
+              controller.latched and "or just type" in controller.overlay._text,
+              controller.overlay._text)
+        check("and typed keys are watched for, once it is known the keyboard is not in a "
+              "password box", wait_until(lambda: any(callable(w) for w in watched), 3))
+        controller._on_key_typed("o")
+        pump(0.05)
+        bar = controller._command_bar
+        check("the first character stops the listening and opens a text box where the bar is",
+              controller.state == IDLE and not controller.recorder.recording and controller.typing
+              and bar is not None and bar.isVisible() and bar.input.text() == "o"
+              and not controller.overlay.showing, bar.input.text() if bar else "")
+        area = app.screenAt(bar.geometry().center()).availableGeometry()
+        check("low on the screen, in the middle",
+              abs(bar.geometry().center().x() - area.center().x()) <= 2
+              and area.bottom() - bar.geometry().bottom() < 120, f"{bar.geometry()}")
+        for ch in "pen chromx\be":
+            controller._on_key_typed(ch)
+        check("what is typed before it has the keyboard shows in it, Backspace included",
+              bar.input.text() == "open chrome", bar.input.text())
+        check("it is given the keyboard, and the hook then lets keys through to it",
+              wait_until(lambda: watched and watched[-1] is None, 3))
+        QTest.keyClicks(bar.input, " now")
+        check("and typing carries on in the box itself", bar.input.text() == "open chrome now")
+        QTest.keyClick(bar.input, Qt.Key_Return)
+        check("Enter sends it as a typed request",
+              wait_until(lambda: len(fake.requests) == before + 1, 5)
+              and fake.requests[-1] == ("open chrome now", True) and not bar.isVisible()
+              and not controller.typing, str(fake.requests[-1:]))
+        wait_until(lambda: controller.state == IDLE, 5)
+        pump(0.2)
+
+        controller._on_key_down()
+        pump(0.1)
+        controller._on_key_up()
+        controller._on_key_typed("x")
+        pump(0.3)
+        QTest.keyClick(controller._command_bar.input, Qt.Key_Escape)
+        pump(0.1)
+        check("Esc puts the box away and nothing is sent",
+              not controller._command_bar.isVisible() and not controller.typing
+              and len(fake.requests) == before + 1)
+        controller._on_key_down()
+        pump(0.1)
+        controller._on_key_up()
+        watched.append("mark")
+        real_consider, real_settle = controller._consider, controller._settle_read_words
+        controller._consider = lambda *a, **k: None         # (only the hearing matters here)
+        controller._settle_read_words = lambda *a, **k: None
+        try:
+            controller._on_partial(controller.utterance, "Open Chrome and go to Gmail")
+        finally:
+            controller._consider, controller._settle_read_words = real_consider, real_settle
+        check("once words are heard, the keys are left alone: they are speaking",
+              watched[-1] is None and controller.state == LISTENING, str(watched[-2:]))
+        controller._on_escape()
+    finally:
+        controller.hotkeys.watch_typing, controller.hotkeys.stop_typing = real_watch, real_unwatch
+    pump(1.6)                               # (the "Cancelled." caption has gone)
+
+    # A talk key made only of Ctrl/Shift is also the start of other shortcuts: listening
+    # begins at once but is not shown until it is clear that is what the keys were for.
+    listener = type(controller.hotkeys)
+    real_kind = listener.modifier_only
+    listener.modifier_only = property(lambda self: True)
+    try:
+        controller._on_key_down()
+        check("with a modifier-only key, listening starts at the press, unseen",
+              controller.state == LISTENING and controller.recorder.recording
+              and not controller.overlay.showing)
+        controller._on_key_cancel()             # ... it was Ctrl+Shift+arrow
+        pump(0.3)
+        check("another shortcut's keys leave no trace: nothing was shown",
+              controller.state == IDLE and not controller.overlay.showing)
+        controller._on_key_down()
+        pump(0.35)
+        check("held, it shows itself after a moment", controller.overlay.showing
+              and controller.overlay.kind == "listening")
+        controller._on_escape()
+        controller._on_key_down()
+        controller._on_key_up()
+        check("tapped, it shows itself at the release",
+              controller.overlay.showing and controller.latched)
+        controller._on_escape()
+    finally:
+        listener.modifier_only = real_kind
+    pump(0.2)
 
     # Starting while the user is still talking (pauses are read as they happen).
     def say_so_far(text: str) -> None:
@@ -784,14 +998,14 @@ def test_controller() -> None:
         fake.mode = "reply"
 
     # Settings applied in place.
-    new = Settings(hotkey=[0x11, 0x5B], sounds=False)
+    new = Settings(hotkey=[0x11, 0x5B], sounds=False, listen_mode="hold")
     controller._apply_settings(new)
     pump(0.3)
     check("settings applied to the live app", controller.settings.hotkey == [0x11, 0x5B]
           and controller.worker.settings is controller.settings
           and controller.hotkeys.modifier_only and fake.resets == 0)
     controller._refresh_menu()
-    check("menu shows the new talk key", controller._hint_action.text() == "Hold Ctrl+Win and speak")
+    check("menu shows the new talk key", controller._hint_action.text() == "Tap Ctrl+Win and speak, or hold it while you speak")
     check("menu shows plan use, not dollars",
           controller._spend_action.text() == "On your Claude plan · 2 commands since launch")
 
@@ -842,7 +1056,8 @@ def test_controller() -> None:
         return made[-1]
 
     vp_app.make_agent = make
-    switched = Settings(hotkey=[0x11, 0x5B], sounds=False, connection="api", theme="dark")
+    switched = Settings(hotkey=[0x11, 0x5B], sounds=False, connection="api", theme="dark",
+                        listen_mode="hold")
     controller._apply_settings(switched)
     check("changing the connection swaps the engine and closes the old one",
           wait_until(lambda: made and controller.worker.agent is made[0], 3)
@@ -852,6 +1067,7 @@ def test_controller() -> None:
     fake = made[0]
     fake.confirm, fake.status = controller.worker._confirm, controller.worker._status
     controller._apply_settings(Settings(hotkey=[0x11, 0x5B], sounds=False, connection="api",
+                                        listen_mode="hold",
                                         theme="light"))
     check("and back to light", not theme.current().dark)
     controller.new_conversation()

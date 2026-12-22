@@ -13,6 +13,7 @@ import ctypes
 import logging
 import threading
 import time
+from ctypes import wintypes
 from typing import Callable
 
 from pynput import keyboard
@@ -105,7 +106,52 @@ class HotkeyListener:
         self._seen: dict[int, float] = {}   # when each released key last reported in
         self._active = False
         self._capture: dict | None = None
+        self._typing: dict | None = None    # set while typed keys are taken (watch_typing)
         self._listener: keyboard.Listener | None = None
+
+    # -- typing instead of talking -------------------------------------------------
+
+    def watch_typing(self, callback: Callable[[str], None]) -> None:
+        """After a tap of the talk key, what follows may be typed instead of spoken.
+        From now until :meth:`stop_typing`, the first key that types a character, and
+        every key after it, is kept from the app that has the keyboard and handed to
+        ``callback`` as text ("\\b" for Backspace, "\\n" for Return), on the hook's own
+        thread. Shortcuts (anything with Ctrl, Alt or Win) and keys that type nothing
+        are left alone until that first character."""
+        self._typing = {"cb": callback, "taking": False}
+
+    def stop_typing(self) -> None:
+        self._typing = None
+
+    @property
+    def taking_typing(self) -> bool:
+        watch = self._typing
+        return bool(watch and watch["taking"])
+
+    def _typed(self, vk: int, scan: int, key: int) -> bool:
+        """A key went down while typing is watched for. True if it was taken."""
+        watch = self._typing
+        if watch is None or key in MODIFIERS or key == VK_ESCAPE:
+            return False
+        if {normalize(v) for v in self._down} & {VK_CONTROL, VK_MENU, VK_LWIN}:
+            return False                        # a shortcut, not typing
+        if watch["taking"]:
+            # The text box is on its way to the front: until it has the keyboard,
+            # nothing typed may land in the app that still does.
+            text = {VK_BACK: "\b", VK_RETURN: "\n"}.get(key)
+            if text is None:
+                text = character(vk, scan)
+        else:
+            text = character(vk, scan)
+            if not text or not text.isprintable():
+                return False                    # Return, arrows, F-keys: not for us
+            watch["taking"] = True
+        if text:
+            try:
+                watch["cb"](text)
+            except Exception:
+                log.exception("typing callback failed")
+        return True
 
     # -- configuration -----------------------------------------------------------
 
@@ -227,6 +273,11 @@ class HotkeyListener:
             self._down.discard(vk)
             self._released.discard(vk)
 
+        if down and self._typing is not None and not self._active \
+                and self._typed(vk, getattr(data, "scanCode", 0), key):
+            self._swallow.add(vk)               # and its release, when it comes
+            return True
+
         if key == VK_ESCAPE:
             if down:
                 if vk in self._swallow:
@@ -287,6 +338,33 @@ class HotkeyListener:
                 cap["cb"](sort_combo(cap["best"]))
             return True
         return False      # release of a key pressed before capture began
+
+
+VK_BACK, VK_RETURN, VK_CAPITAL = 0x08, 0x0D, 0x14
+user32.ToUnicodeEx.argtypes = (wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_ubyte),
+                               wintypes.LPWSTR, ctypes.c_int, wintypes.UINT, wintypes.HANDLE)
+user32.ToUnicodeEx.restype = ctypes.c_int
+user32.GetKeyboardLayout.argtypes = (wintypes.DWORD,)
+user32.GetKeyboardLayout.restype = wintypes.HANDLE
+user32.GetKeyState.argtypes = (ctypes.c_int,)
+user32.GetKeyState.restype = ctypes.c_short
+
+
+def character(vk: int, scan: int) -> str:
+    """What pressing this key types right now, in the keyboard layout of the window
+    that has the keyboard, with Shift and Caps Lock as they are. "" for keys that
+    type nothing. (Asked for without disturbing a half-typed accent.)"""
+    state = (ctypes.c_ubyte * 256)()
+    if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+        state[VK_SHIFT] = 0x80
+    if user32.GetKeyState(VK_CAPITAL) & 1:
+        state[VK_CAPITAL] = 1
+    front = user32.GetForegroundWindow()
+    thread = user32.GetWindowThreadProcessId(front, None) if front else 0
+    layout = user32.GetKeyboardLayout(thread)
+    buffer = ctypes.create_unicode_buffer(8)
+    count = user32.ToUnicodeEx(vk, scan, state, buffer, 8, 0x4, layout)
+    return buffer.value[:count] if count > 0 else ""
 
 
 def _mask_menu() -> None:

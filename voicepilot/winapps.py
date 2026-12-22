@@ -72,6 +72,13 @@ class Window:
         return " ".join(b for b in bits if b)
 
 
+def exe_of(hwnd) -> str:
+    """The program a window belongs to: its file name in lower case, without ".exe"."""
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _exe_name(pid.value) if pid.value else ""
+
+
 def _exe_name(pid: int) -> str:
     handle = kernel32.OpenProcess(0x1000, False, pid)
     if not handle:

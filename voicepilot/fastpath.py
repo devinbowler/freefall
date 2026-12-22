@@ -73,7 +73,8 @@ def web_too(action: "Action") -> bool:
                                         for w in WEB_TOO)
 
 _FILLER = re.compile(
-    r"^(ok(ay)?|so|um+|uh+|er+|mm+|mm-hmm|hmm+|oh|hey|hi|yo|yeah|yep|yes|alright|"
+    r"^((free|tree)[\s-]*(fall|ball)|pre[\s-]*fall|refall|"           # the assistant's own name
+    r"ok(ay)?|so|um+|uh+|er+|mm+|mm-hmm|hmm+|oh|hey|hi|yo|yeah|yep|yes|alright|"
     r"all right|right|well|please|now|first|then|and|also|next|after that|"
     r"can (you|we|i)|could (you|we)|would (you|we)|will (you|we)|should we|"
     r"i want (you )?to|i need (you )?to|i'd like (you )?to|we want to|we need to|"

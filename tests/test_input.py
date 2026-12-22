@@ -160,7 +160,8 @@ def test_hook() -> None:
 
         user_key(KEY_A)
         user_key(KEY_A, up=True)
-        check("ordinary typing passes straight through", window.edit.toPlainText() == "a"
+        # (Either case: Caps Lock may be on, and that is the user's business.)
+        check("ordinary typing passes straight through", window.edit.toPlainText().lower() == "a"
               and fired == {"down": 0, "up": 0, "cancel": 0, "escape": 0}, window.edit.toPlainText())
 
         ensure_front()
@@ -277,6 +278,51 @@ def test_hook() -> None:
         user_key(ESC)
         user_key(ESC, up=True)
         check("Esc cancels recording", captured[-1] is None)
+
+        # Typing instead of talking: after a tap, typed keys are ours, not the app's.
+        ensure_front()
+        window.edit.clear()
+        window.edit.setFocus()
+        pump(0.1)
+        typed: list[str] = []
+        listener.watch_typing(typed.append)
+        user_key(0x25)                          # Left arrow: types nothing
+        user_key(0x25, up=True)
+        user_key(CTRL)
+        user_key(KEY_A)                         # Ctrl+A: a shortcut
+        user_key(KEY_A, up=True)
+        user_key(CTRL, up=True)
+        check("before the first character, keys that type nothing and shortcuts are left alone",
+              typed == [] and not listener.taking_typing, str(typed))
+        user_key(KEY_A)
+        user_key(KEY_A, up=True)
+        check("the first character typed is taken, and kept from the app in front",
+              [t.lower() for t in typed] == ["a"] and listener.taking_typing
+              and window.edit.toPlainText() == "", f"{typed} {window.edit.toPlainText()!r}")
+        user_key(KEY_D)
+        user_key(KEY_D, up=True)
+        user_key(SPACE)
+        user_key(SPACE, up=True)
+        user_key(0x08)                          # Backspace
+        user_key(0x08, up=True)
+        user_key(0x0D)                          # Return
+        user_key(0x0D, up=True)
+        check("then every key is, with Backspace and Return as themselves",
+              [t.lower() for t in typed] == ["a", "d", " ", "\b", "\n"]
+              and window.edit.toPlainText() == "", f"{typed} {window.edit.toPlainText()!r}")
+        armed[0] = False
+        before = fired["escape"]
+        user_key(ESC)
+        user_key(ESC, up=True)
+        check("Esc is left to whoever is listening for it", [t.lower() for t in typed][-1] == "\n"
+              and len(typed) == 5 and fired["escape"] == before)
+        listener.stop_typing()
+        user_key(KEY_D)
+        user_key(KEY_D, up=True)
+        check("once the text box has the keyboard, keys go where the keyboard is again",
+              window.edit.toPlainText().lower() == "d" and len(typed) == 5,
+              f"{typed} {window.edit.toPlainText()!r}")
+        window.edit.clear()
     finally:
         for vk in (SPACE, KEY_D, F9, SHIFT, CTRL, ESC):
             if user32.GetAsyncKeyState(vk) & 0x8000:
@@ -562,7 +608,8 @@ def test_accessibility_and_guards() -> None:
             started = time.perf_counter()
             covered = act(lambda: uia.element_at(bx2, by2))
             check("a point under the badge is never reported as the badge",
-                  covered is None or covered.get("name") != "Voice Pilot", str(covered))
+                  covered is None or covered.get("name") not in ("Voice Pilot", "Freefall"),
+                  str(covered))
             print(f"      point under the badge answered in "
                   f"{(time.perf_counter() - started) * 1000:.0f} ms")
         finally:
@@ -592,7 +639,7 @@ def test_accessibility_and_guards() -> None:
             return answer[0]
 
         executor = tools.Executor(comp, confirm)
-        executor.settle = lambda max_wait: None
+        executor.settle = lambda max_wait, first=0.08, still_for=0.0: None
 
         class Call:
             def __init__(self, call_id, name, toolset=None, **inp):
@@ -632,7 +679,7 @@ def test_accessibility_and_guards() -> None:
               and abs(int(found[1]) - bx) <= 2 and abs(int(found[2]) - by) <= 2, listing)
         check("read_ui hides the password", "hunter2" not in listing and '"(hidden)"' in listing, listing)
         check("looking only: no screenshot attached", isinstance(results[1]["content"], str))
-        executor.settle = lambda max_wait: None
+        executor.settle = lambda max_wait, first=0.08, still_for=0.0: None
         results, _ = act(lambda: executor.run_batch([Call("c6", "mouse_move", "computer", coordinate=[bx, by])]))
         content = results[0]["content"]
         check("after an action a fresh screenshot is attached, with the window's controls",
@@ -644,6 +691,11 @@ def test_accessibility_and_guards() -> None:
 
 
 if __name__ == "__main__":
+    if ctypes.WinDLL("user32").GetKeyState(0x14) & 1:
+        # These checks press real letter keys and compare what arrives, letter for letter.
+        window.close()
+        print("NOT RUN: Caps Lock is on. Turn it off and run this again.")
+        sys.exit(2)
     try:
         test_glide_path()
         test_hook()

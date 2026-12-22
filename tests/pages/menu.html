@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VP test menu</title>
+<!-- A made-up food-ordering page for Voice Pilot's tests: a long menu, and an item
+     dialog with its own scrolling list of options built the ways real sites build them
+     (native inputs, ARIA checkboxes, toggle buttons, a drop-down). Everything that is
+     chosen is mirrored in the window title, so a test can check it without looking. -->
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.4 "Segoe UI", sans-serif; color: #1f1e1b; background: #faf9f6; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; gap: 12px; align-items: center;
+           padding: 12px 24px; background: #fff; border-bottom: 1px solid #e7e3da; }
+  header h1 { font-size: 18px; margin: 0 auto 0 0; }
+  input[type=search] { width: 280px; padding: 8px 10px; border: 1px solid #d6d1c5; border-radius: 8px; }
+  button, .toggle { font: inherit; padding: 8px 14px; border: 1px solid #d6d1c5; border-radius: 8px;
+                    background: #fff; cursor: pointer; }
+  nav { display: flex; gap: 16px; padding: 10px 24px; }
+  main { padding: 0 24px 80px; max-width: 1100px; }
+  h2 { margin: 28px 0 10px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .item { display: block; height: 132px; padding: 14px; background: #fff; border: 1px solid #e7e3da;
+          border-radius: 12px; text-align: left; }
+  .item b { display: block; margin-bottom: 4px; }
+  #veil { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; z-index: 10; }
+  #dialog { position: fixed; left: 50%; top: 8vh; transform: translateX(-50%); width: 560px;
+            max-height: 80vh; display: none; flex-direction: column; background: #fff;
+            border-radius: 14px; z-index: 11; box-shadow: 0 20px 60px rgba(0,0,0,.3); }
+  #dialog.open, #veil.open { display: flex; }
+  #dialog h3 { margin: 0; padding: 16px 20px; border-bottom: 1px solid #e7e3da; }
+  #options { overflow: auto; padding: 4px 20px 16px; }
+  fieldset { border: 0; padding: 0; margin: 14px 0 0; }
+  legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
+  .opt { display: flex; align-items: center; gap: 10px; height: 44px; border-bottom: 1px solid #f1efe9; }
+  .box { width: 18px; height: 18px; border: 2px solid #9a958a; border-radius: 4px; flex: none; }
+  [aria-checked=true] .box, [aria-pressed=true] .box { background: #d4622b; border-color: #d4622b; }
+  [role=checkbox] { cursor: pointer; }
+  .toggle { border: 0; background: none; padding: 0; width: 100%; text-align: left; }
+  footer { display: flex; gap: 12px; align-items: center; padding: 14px 20px;
+           border-top: 1px solid #e7e3da; }
+  #add { margin-left: auto; background: #d4622b; border-color: #d4622b; color: #fff; }
+  #log { position: fixed; right: 12px; bottom: 12px; background: #1f1e1b; color: #fff;
+         padding: 6px 10px; border-radius: 8px; font-size: 12px; max-width: 60vw; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Olive &amp; Ember</h1>
+  <input type="search" id="search" placeholder="Search the menu" aria-label="Search the menu">
+  <button id="send">Send feedback</button>
+  <button id="cart">Cart (0)</button>
+</header>
+<nav id="nav"></nav>
+<main id="menu"></main>
+
+<div id="veil"></div>
+<div id="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+  <h3 id="dialog-title">Item</h3>
+  <div id="options"></div>
+  <footer>
+    <button id="less" aria-label="Decrease quantity">−</button>
+    <span id="qty" aria-live="polite">1</span>
+    <button id="more" aria-label="Increase quantity">+</button>
+    <button id="close">Cancel</button>
+    <button id="add">Add to cart</button>
+  </footer>
+</div>
+<div id="log" aria-hidden="true">ready</div>
+
+<script>
+const SECTIONS = {
+  "Bowls": ["Greens + Grains Bowl", "Harissa Avocado Bowl", "Chicken + Rice Bowl", "Spicy Lamb Bowl",
+            "Falafel Crunch Bowl", "Steak + Feta Bowl", "Lentil Avocado Bowl", "Tahini Caesar Bowl",
+            "Garlic Chicken Bowl", "Roasted Veggie Bowl", "Salmon Power Bowl", "Build Your Own Bowl"],
+  "Pitas": ["Crispy Falafel Pita", "Spicy Chicken Pita", "Greek Chicken Pita", "Steak + Harissa Pita",
+            "Lamb Meatball Pita", "Garlic Ranch Pita", "Roasted Veggie Pita", "Build Your Own Pita",
+            "Kids Chicken Pita", "Breakfast Egg Pita", "Hummus Veggie Pita", "Salmon Dill Pita"],
+  "Sides": ["Classic Pita Chips", "Garlic Ranch Pita Chips", "Side of Hummus", "Side of Tzatziki",
+            "Crazy Feta Dip", "Harissa Dip", "Lentil Soup", "Chicken Rice Soup", "Side Salad",
+            "Roasted Potatoes", "Falafel (3 pieces)", "Warm Pita Bread"],
+  "Drinks": ["Blueberry Lavender Soda", "Cucumber Mint Lime", "Classic Lemonade", "Strawberry Citrus",
+             "Unsweetened Tea", "Pineapple Apple Mint", "Sparkling Water", "Bottled Water",
+             "Cold Brew Coffee", "Orange Juice", "Apple Juice", "Kids Milk"],
+  "Desserts": ["Chocolate Chip Cookie", "Salted Caramel Brownie", "Baklava Bite", "Lemon Olive Oil Cake",
+               "Greek Yogurt Parfait", "Date + Walnut Bar", "Sesame Cookie", "Pistachio Shortbread",
+               "Honey Cake", "Fruit Cup", "Rice Pudding", "Chocolate Mousse"],
+};
+// kind: how the option is built. Real sites mix all of these.
+const GROUPS = [
+  ["Greens", "native", ["Romaine", "Arugula", "Baby Spinach", "SuperGreens", "SplendidGreens"]],
+  ["Grains", "aria", ["Brown Rice", "Saffron Basmati Rice", "Black Lentils", "RightRice"]],
+  ["Protein", "radio", ["Grilled Chicken", "Harissa Honey Chicken", "Braised Lamb", "Spicy Lamb Meatballs",
+                        "Grilled Steak", "Falafel", "Roasted Vegetables"]],
+  ["Dips + Spreads", "toggle", ["Tzatziki", "Hummus", "Crazy Feta", "Harissa", "Roasted Eggplant",
+                                "Red Pepper Hummus"]],
+  ["Toppings", "aria", ["Corn", "Cucumber", "Broccoli", "Tomato + Onion", "Pickled Onions",
+                        "Kalamata Olives", "Shredded Romaine", "Cabbage Slaw", "Pita Crisps",
+                        "Feta", "Avocado", "Fiery Broccoli", "Salt-Brined Pickles", "Lentil Tabbouleh"]],
+  ["Dressing", "native", ["Lemon Herb Tahini", "Greek Vinaigrette", "Garlic Dressing", "Skhug",
+                          "Yogurt Dill", "Hot Harissa Vinaigrette", "Tahini Caesar", "Balsamic Date"]],
+];
+
+const state = { cart: [], item: "", chosen: new Set(), qty: 1, clicks: 0, typed: "", sent: 0 };
+const $ = id => document.getElementById(id);
+
+function show() {
+  const cart = state.cart.map(e => `${e.qty}x ${e.item} [${e.options.join(", ")}]`).join(" / ");
+  document.title = `VP test menu | open=${state.item} | sel=${[...state.chosen].join(";")}` +
+                   ` | qty=${state.qty} | cart=${cart} | search=${state.typed} | sent=${state.sent}` +
+                   ` | clicks=${state.clicks}`;
+  $("cart").textContent = `Cart (${state.cart.reduce((n, e) => n + e.qty, 0)})`;
+  $("qty").textContent = state.qty;
+  $("log").textContent = document.title;
+}
+
+function pick(name, on) {
+  on ? state.chosen.add(name) : state.chosen.delete(name);
+  show();
+}
+
+function option(kind, group, name) {
+  const row = document.createElement("div");
+  row.className = "opt";
+  if (kind === "native" || kind === "radio") {
+    const label = document.createElement("label");
+    label.style.cssText = "display:flex;gap:10px;align-items:center;width:100%;cursor:pointer";
+    const input = document.createElement("input");
+    input.type = kind === "radio" ? "radio" : "checkbox";
+    input.name = group;
+    input.addEventListener("change", () => {
+      if (kind === "radio") {
+        for (const other of document.getElementsByName(group)) state.chosen.delete(other.dataset.name);
+      }
+      pick(name, input.checked);
+    });
+    input.dataset.name = name;
+    label.append(input, name);
+    row.append(label);
+  } else if (kind === "aria") {
+    // A div that is a checkbox only by its role, as component libraries build them.
+    row.setAttribute("role", "checkbox");
+    row.setAttribute("aria-checked", "false");
+    row.tabIndex = 0;
+    const box = document.createElement("span");
+    box.className = "box";
+    row.append(box, name);
+    row.addEventListener("click", () => {
+      const on = row.getAttribute("aria-checked") !== "true";
+      row.setAttribute("aria-checked", String(on));
+      pick(name, on);
+    });
+  } else {
+    const button = document.createElement("button");
+    button.className = "toggle";
+    button.setAttribute("aria-pressed", "false");
+    const box = document.createElement("span");
+    box.className = "box";
+    box.style.cssText = "display:inline-block;vertical-align:middle;margin-right:10px";
+    button.append(box, name);
+    button.addEventListener("click", () => {
+      const on = button.getAttribute("aria-pressed") !== "true";
+      button.setAttribute("aria-pressed", String(on));
+      pick(name, on);
+    });
+    row.append(button);
+  }
+  return row;
+}
+
+function openItem(name) {
+  state.item = name;
+  state.chosen = new Set();
+  state.qty = 1;
+  $("dialog-title").textContent = name;
+  const box = $("options");
+  box.textContent = "";
+  for (const [group, kind, names] of GROUPS) {
+    const set = document.createElement("fieldset");
+    const legend = document.createElement("legend");
+    legend.textContent = group;
+    set.append(legend);
+    for (const n of names) set.append(option(kind, group, n));
+    box.append(set);
+  }
+  const notes = document.createElement("fieldset");
+  notes.innerHTML = '<legend>Extras</legend>' +
+    '<label class="opt">Spice level <select id="spice" aria-label="Spice level">' +
+    '<option>Mild</option><option>Medium</option><option>Hot</option></select></label>' +
+    '<label class="opt">Notes <input id="notes" aria-label="Notes for the kitchen" style="flex:1"></label>';
+  box.append(notes);
+  $("spice").addEventListener("change", e => pick("spice:" + e.target.value, true));
+  $("notes").addEventListener("input", e => { state.typed = e.target.value; show(); });
+  $("dialog").classList.add("open");
+  $("veil").classList.add("open");
+  box.scrollTop = 0;
+  show();
+}
+
+function closeItem() {
+  state.item = "";
+  $("dialog").classList.remove("open");
+  $("veil").classList.remove("open");
+  show();
+}
+
+for (const [section, items] of Object.entries(SECTIONS)) {
+  const link = document.createElement("a");
+  link.href = "#" + section;
+  link.textContent = section;
+  $("nav").append(link);
+  const h = document.createElement("h2");
+  h.id = section;
+  h.textContent = section;
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  items.forEach((name, i) => {
+    const card = document.createElement("button");
+    card.className = "item";
+    card.innerHTML = `<b>${name.replace("&", "&amp;")}</b><span>$${(8.5 + i * 0.45).toFixed(2)}</span>`;
+    card.setAttribute("aria-label", name);
+    card.addEventListener("click", () => openItem(name));
+    grid.append(card);
+  });
+  $("menu").append(h, grid);
+}
+
+$("add").addEventListener("click", () => {
+  state.cart.push({ item: state.item, qty: state.qty, options: [...state.chosen] });
+  closeItem();
+});
+$("close").addEventListener("click", closeItem);
+$("veil").addEventListener("click", closeItem);
+$("more").addEventListener("click", () => { state.qty += 1; show(); });
+$("less").addEventListener("click", () => { state.qty = Math.max(1, state.qty - 1); show(); });
+$("search").addEventListener("input", e => { state.typed = e.target.value; show(); });
+$("send").addEventListener("click", () => { state.sent += 1; show(); });
+document.addEventListener("click", () => { state.clicks += 1; show(); }, true);
+show();
+</script>
+</body>
+</html>

@@ -149,7 +149,7 @@ def check_async(done: Callable[[Status], None] | None = None) -> None:
 def sign_in_command(cli: Path, *arguments: str, keep_open: bool = True) -> str:
     """A cmd.exe line that runs Claude Code and then waits, so the outcome can be read."""
     tail = " & echo. & pause" if keep_open else ""
-    return (f'cmd.exe /d /s /c "title Voice Pilot: sign in to Claude & "{cli}" '
+    return (f'cmd.exe /d /s /c "title Freefall: sign in to Claude & "{cli}" '
             f'{" ".join(arguments)}{tail}"')
 
 

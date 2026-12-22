@@ -54,6 +54,9 @@ def plan_included() -> bool:
         return False
     return (Path(spec.origin).parent / "_bundled" / "claude.exe").is_file()
 THEMES = ("system", "light", "dark")
+# When it listens: all the time, for its name ("always"), or with the talk key
+# ("hold": tap it and speak, and it stops when you do; or hold it while you speak).
+LISTEN_MODES = ("always", "hold")
 # How quickly the on-screen cursor glides and text is typed, slowest first.
 CURSOR_SPEEDS = ("relaxed", "normal", "fast")
 
@@ -68,6 +71,12 @@ class Settings:
     hotkey: list[int] = field(default_factory=lambda: [VK_CONTROL, VK_SHIFT, VK_SPACE])
     connection: str = "plan"      # "plan" = Claude subscription sign-in, "api" = API key
     theme: str = "system"         # "system", "light" or "dark"
+    listen_mode: str = "always"   # "always": hears its name; "hold": with the talk key
+    show_bar: bool = True         # keep the small bar at the bottom of the screen
+    memory: str = "auto"          # the speech model: "auto", "ready" (kept) or "light"
+    muted: bool = False           # always listening, but switched off with the key for now
+    follow_ups: bool = True       # after an exchange, take follow-ups without the name
+    deep_work: bool = True        # hand code, drawing and long writing to a stronger model
     mic_device: str = ""          # input device name; empty = Windows default
     mic_warm_seconds: int = 45    # keep the mic open this long after use; 0 = never, -1 = always
     attach_screenshot: bool = True
@@ -75,7 +84,7 @@ class Settings:
     stop_on_mouse_takeover: bool = True
     show_cursor: bool = True      # draw Voice Pilot's own pointer badge while it works
     cursor_speed: str = "normal"  # "relaxed", "normal" or "fast"
-    max_steps: int = 40           # model round trips allowed for one spoken command
+    max_steps: int = 80           # model round trips allowed for one spoken command
     screenshot_max_edge: int = 1280   # Anthropic's recommended size for computer use
     session_idle_seconds: int = 270   # start a fresh conversation after this much quiet
     stt_threads: int = 4
@@ -87,6 +96,10 @@ class Settings:
             self.connection = "api"
         if self.theme not in THEMES:
             self.theme = "system"
+        if self.listen_mode not in LISTEN_MODES:
+            self.listen_mode = "always"
+        if self.memory not in ("auto", "ready", "light"):
+            self.memory = "auto"
         if self.cursor_speed not in CURSOR_SPEEDS:
             self.cursor_speed = "normal"
         if not isinstance(self.hotkey, list) or not self.hotkey or not all(

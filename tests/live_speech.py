@@ -170,7 +170,7 @@ def main() -> int:
 
     if not real:
         vp_app.connected = lambda settings: True
-        vp_app.load_settings = lambda: Settings(sounds=False)
+        vp_app.load_settings = lambda: Settings(sounds=False, listen_mode="hold")
     controller = Controller(app)
     mic = ClipMic(clip, controller)
     controller.recorder = mic
