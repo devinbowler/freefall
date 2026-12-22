@@ -1844,10 +1844,14 @@ def test_controls_listed() -> None:
                                 control("e2", "CheckBox", "Starred", state="checked", area=400),
                                 control("e3", "Link", "Older messages", off=True),
                                 control("e4", "Link", "Privacy", off=True)]}
+    # (Windows has no window in front while the PC is locked, and then nothing is listed.)
+    real_front = tools.user32.GetForegroundWindow
+    tools.user32.GetForegroundWindow = lambda: real_front() or tools.user32.GetDesktopWindow()
     try:
         h.run("compose")
     finally:
         uia.snapshot = real
+        tools.user32.GetForegroundWindow = real_front
     first = h.api.requests[0]["messages"][0]["content"]
     check("opening turn: text, screenshot, controls",
           [b["type"] for b in first] == ["text", "image", "text"]
